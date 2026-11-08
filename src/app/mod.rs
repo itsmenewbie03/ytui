@@ -256,6 +256,10 @@ fn append_automix(queue: &mut Vec<PlaybackTrack>, automix: UpNextQueue) {
     );
 }
 
+fn queue_navigation_stays_stopped(status: &PlaybackStatus) -> bool {
+    matches!(status, PlaybackStatus::Stopped | PlaybackStatus::Error)
+}
+
 impl App {
     fn new(
         runtime: Runtime,
@@ -1834,7 +1838,7 @@ impl App {
         };
         self.playback.queue_index = Some(index);
         self.up_next_state.select(Some(index));
-        if matches!(self.playback.status, PlaybackStatus::Stopped) {
+        if queue_navigation_stays_stopped(&self.playback.status) {
             self.play_receiver = None;
             self.player = None;
             self.request_lyrics(&track);
@@ -2225,6 +2229,14 @@ mod tests {
             watch_url("dQw4w9WgXcQ"),
             "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
         );
+    }
+
+    #[test]
+    fn queue_navigation_preserves_mpris_stopped_states() {
+        assert!(queue_navigation_stays_stopped(&PlaybackStatus::Stopped));
+        assert!(queue_navigation_stays_stopped(&PlaybackStatus::Error));
+        assert!(!queue_navigation_stays_stopped(&PlaybackStatus::Playing));
+        assert!(!queue_navigation_stays_stopped(&PlaybackStatus::Paused));
     }
 
     fn playback(video_id: &str) -> PlaybackTrack {

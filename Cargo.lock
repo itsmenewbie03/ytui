@@ -4371,6 +4371,7 @@ dependencies = [
  "tokio",
  "toml",
  "unicode-segmentation",
+ "zbus",
 ]
 
 [[package]]

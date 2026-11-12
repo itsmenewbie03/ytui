@@ -14,6 +14,9 @@ use crate::scraper::ytmusic::{
     AccountIdentity, AudioStreamInfo, PlaylistPlayback, UpNextQueue, YTMusic, YTMusicHomeFeed,
     YTMusicSearchResults,
 };
+use crate::soundproof::{
+    AiDetectionPolicy, ArtistAssessment, ArtistStatus, SoundProofLoader, SoundProofState,
+};
 use crate::sponsorblock::{Segment, SponsorBlockClient, skip_target};
 use color_eyre::eyre::{Context, Result};
 use crossterm::{
@@ -39,6 +42,9 @@ const SETTINGS_ACCOUNT_ROW: usize = 1;
 const SETTINGS_SPONSORBLOCK_ROW: usize = 2;
 const SETTINGS_WATCH_HISTORY_ROW: usize = 3;
 const SETTINGS_MINI_PLAYER_ROW: usize = 4;
+const SETTINGS_SOUNDPROOF_ENABLED_ROW: usize = 5;
+const SETTINGS_SOUNDPROOF_SKIP_ROW: usize = 6;
+const SETTINGS_ROW_MAX: usize = SETTINGS_SOUNDPROOF_SKIP_ROW;
 const ACCENT_COLORS: [AccentColor; 14] = [
     AccentColor::new("Rosewater", 0xf5, 0xe0, 0xdc),
     AccentColor::new("Flamingo", 0xf2, 0xcd, 0xcd),
@@ -219,6 +225,12 @@ struct App {
     sponsorblock_segments: Vec<Segment>,
     pending_auto_skip: Option<AutoSkipAttempt>,
     recent_auto_skip: Option<AutoSkipAttempt>,
+    soundproof_loader: SoundProofLoader,
+    soundproof_state: SoundProofState,
+    soundproof_assessment: ArtistAssessment,
+    soundproof_assessed_track: Option<String>,
+    soundproof_consecutive_skips: usize,
+    soundproof_preserve_skip_chain: bool,
     animation_started: Instant,
     last_watch_report: Option<Instant>,
 }
@@ -342,6 +354,12 @@ impl App {
             sponsorblock_segments: Vec::new(),
             pending_auto_skip: None,
             recent_auto_skip: None,
+            soundproof_loader: SoundProofLoader::new(),
+            soundproof_state: SoundProofState::default(),
+            soundproof_assessment: ArtistAssessment::unavailable(),
+            soundproof_assessed_track: None,
+            soundproof_consecutive_skips: 0,
+            soundproof_preserve_skip_chain: false,
             animation_started: Instant::now(),
             last_watch_report: None,
         }
@@ -356,6 +374,7 @@ impl App {
             self.poll_play_request();
             self.poll_lyrics();
             self.poll_sponsorblock();
+            self.poll_soundproof();
             self.poll_playlist();
             self.poll_up_next();
             self.poll_player_events();
@@ -533,6 +552,10 @@ impl App {
                                 self.toggle_watch_history();
                             } else if self.settings_row == SETTINGS_MINI_PLAYER_ROW {
                                 self.toggle_mini_player_layout();
+                            } else if self.settings_row == SETTINGS_SOUNDPROOF_ENABLED_ROW {
+                                self.toggle_soundproof_enabled();
+                            } else if self.settings_row == SETTINGS_SOUNDPROOF_SKIP_ROW {
+                                self.toggle_soundproof_auto_skip();
                             } else {
                                 self.focus = Focus::Nav;
                             }
@@ -560,6 +583,30 @@ impl App {
                         {
                             self.settings_page = SettingsPage::SponsorBlock;
                         }
+                        KeyCode::Right | KeyCode::Char('l')
+                            if self.is_settings()
+                                && self.settings_row == SETTINGS_SOUNDPROOF_ENABLED_ROW =>
+                        {
+                            self.toggle_soundproof_enabled();
+                        }
+                        KeyCode::Left | KeyCode::Char('h')
+                            if self.is_settings()
+                                && self.settings_row == SETTINGS_SOUNDPROOF_ENABLED_ROW =>
+                        {
+                            self.toggle_soundproof_enabled();
+                        }
+                        KeyCode::Right | KeyCode::Char('l')
+                            if self.is_settings()
+                                && self.settings_row == SETTINGS_SOUNDPROOF_SKIP_ROW =>
+                        {
+                            self.toggle_soundproof_auto_skip();
+                        }
+                        KeyCode::Left | KeyCode::Char('h')
+                            if self.is_settings()
+                                && self.settings_row == SETTINGS_SOUNDPROOF_SKIP_ROW =>
+                        {
+                            self.toggle_soundproof_auto_skip();
+                        }
                         KeyCode::Left | KeyCode::Char('h') => self.focus = Focus::Nav,
                         KeyCode::Up | KeyCode::Char('k') if self.is_home_list() => {
                             self.previous_home();
@@ -577,8 +624,7 @@ impl App {
                             self.next_search();
                         }
                         KeyCode::Down | KeyCode::Char('j') if self.is_settings() => {
-                            self.settings_row =
-                                (self.settings_row + 1).min(SETTINGS_MINI_PLAYER_ROW);
+                            self.settings_row = (self.settings_row + 1).min(SETTINGS_ROW_MAX);
                         }
                         KeyCode::Enter if self.is_home_list() => self.select_home_item(),
                         KeyCode::Enter if self.is_search_list() => self.select_search_item(),
@@ -598,6 +644,18 @@ impl App {
                                 && self.settings_row == SETTINGS_MINI_PLAYER_ROW =>
                         {
                             self.toggle_mini_player_layout();
+                        }
+                        KeyCode::Enter
+                            if self.is_settings()
+                                && self.settings_row == SETTINGS_SOUNDPROOF_ENABLED_ROW =>
+                        {
+                            self.toggle_soundproof_enabled();
+                        }
+                        KeyCode::Enter
+                            if self.is_settings()
+                                && self.settings_row == SETTINGS_SOUNDPROOF_SKIP_ROW =>
+                        {
+                            self.toggle_soundproof_auto_skip();
                         }
                         KeyCode::Enter
                             if self.is_settings()
@@ -1278,6 +1336,154 @@ impl App {
         ));
     }
 
+    fn toggle_soundproof_enabled(&mut self) {
+        self.config.soundproof.enabled = !self.config.soundproof.enabled;
+        if !self.config.soundproof.enabled {
+            self.config.soundproof.auto_skip = false;
+        }
+        if let Err(error) = self.config.save() {
+            self.notification = Some(Notification::warning("Config not saved", error));
+        }
+        self.soundproof_assessed_track = None;
+        self.update_soundproof_assessment();
+        let message = if self.config.soundproof.enabled {
+            "SoundProof enabled (dump-based, no playback data sent)."
+        } else {
+            "SoundProof disabled."
+        };
+        self.notification = Some(Notification::info("SoundProof", message));
+    }
+
+    fn toggle_soundproof_auto_skip(&mut self) {
+        if !self.config.soundproof.enabled {
+            self.config.soundproof.enabled = true;
+        }
+        self.config.soundproof.auto_skip = !self.config.soundproof.auto_skip;
+        if let Err(error) = self.config.save() {
+            self.notification = Some(Notification::warning("Config not saved", error));
+        }
+        self.soundproof_assessed_track = None;
+        self.update_soundproof_assessment();
+        let message = if self.config.soundproof.auto_skip {
+            "Auto-skip AI artists enabled."
+        } else {
+            "Auto-skip AI artists disabled."
+        };
+        self.notification = Some(Notification::info("SoundProof", message));
+    }
+
+    fn soundproof_policy(&self) -> AiDetectionPolicy {
+        AiDetectionPolicy {
+            minimum_ai_percent: self.config.soundproof.min_ai_percent,
+            minimum_votes: self.config.soundproof.min_votes as u64,
+        }
+    }
+
+    fn poll_soundproof(&mut self) {
+        if !self.config.soundproof.enabled {
+            return;
+        }
+        let had_directory = self.soundproof_state.directory.is_some();
+        self.soundproof_loader
+            .request(&self.runtime, &mut self.soundproof_state);
+        self.soundproof_loader.poll(&mut self.soundproof_state);
+        let directory_now = self.soundproof_state.directory.is_some();
+        let directory_became_available = !had_directory && directory_now;
+        self.refresh_soundproof_assessment(false, directory_became_available);
+    }
+
+    fn update_soundproof_assessment(&mut self) {
+        self.refresh_soundproof_assessment(true, false);
+    }
+
+    fn refresh_soundproof_assessment(
+        &mut self,
+        allow_auto_skip: bool,
+        directory_became_available: bool,
+    ) {
+        if !self.config.soundproof.enabled {
+            self.soundproof_assessment = ArtistAssessment::unavailable();
+            self.soundproof_assessed_track =
+                self.playback.track.as_ref().map(|t| t.video_id.clone());
+            return;
+        }
+
+        let Some(track) = self.playback.track.as_ref() else {
+            self.soundproof_assessment = ArtistAssessment::unknown();
+            self.soundproof_assessed_track = None;
+            self.soundproof_consecutive_skips = 0;
+            return;
+        };
+
+        let track_id = track.video_id.clone();
+        let same_track = self.soundproof_assessed_track.as_deref() == Some(track_id.as_str());
+        let needs_directory_refresh = same_track
+            && directory_became_available
+            && self.soundproof_assessment.status == ArtistStatus::Unavailable;
+
+        if same_track && !needs_directory_refresh {
+            // Keep verdict in sync with loading/unavailable state transitions for same track
+            // when data isn't newly available (e.g. still loading) by recomputing cheaply.
+            let recomputed = self.soundproof_policy().assess_credit(
+                self.soundproof_state.directory.as_ref(),
+                Some(&track.artist),
+            );
+            if recomputed != self.soundproof_assessment {
+                self.soundproof_assessment = recomputed;
+            }
+            return;
+        }
+
+        self.soundproof_assessed_track = Some(track_id);
+        self.soundproof_assessment = self.soundproof_policy().assess_credit(
+            self.soundproof_state.directory.as_ref(),
+            Some(&track.artist),
+        );
+
+        if allow_auto_skip {
+            self.maybe_soundproof_skip();
+        }
+    }
+
+    fn maybe_soundproof_skip(&mut self) {
+        if !self.config.soundproof.enabled || !self.config.soundproof.auto_skip {
+            self.soundproof_consecutive_skips = 0;
+            return;
+        }
+        if self.soundproof_assessment.status != ArtistStatus::Ai {
+            self.soundproof_consecutive_skips = 0;
+            return;
+        }
+        if self.soundproof_consecutive_skips >= 5 {
+            self.notification = Some(Notification::warning(
+                "SoundProof",
+                "Stopped auto-skipping after several flagged tracks.",
+            ));
+            return;
+        }
+        let Some(artist) = self.soundproof_assessment.artist.as_ref() else {
+            return;
+        };
+        // Avoid skipping if there's nowhere to go.
+        let has_next = self
+            .playback
+            .queue_index
+            .is_some_and(|i| i + 1 < self.playback.queue.len());
+        if !has_next {
+            return;
+        }
+        self.soundproof_consecutive_skips += 1;
+        self.soundproof_preserve_skip_chain = true;
+        let percent = artist.ai_vote_percent();
+        if self.config.soundproof.show_toast_on_skip {
+            self.notification = Some(Notification::info(
+                "Skipped (SoundProof)",
+                format!("{} — flagged AI ({}%)", artist.name, percent),
+            ));
+        }
+        self.next_track();
+    }
+
     fn toggle_sponsorblock_category(&mut self) {
         let index = self.sponsorblock_state.selected().unwrap_or_default();
         let category = SponsorBlockCategory::ALL[index];
@@ -1507,6 +1713,12 @@ impl App {
         self.pending_pause = None;
         self.playback.watch_tracking = None;
         self.last_watch_report = None;
+        self.soundproof_assessed_track = None;
+        if self.soundproof_preserve_skip_chain {
+            self.soundproof_preserve_skip_chain = false;
+        } else {
+            self.soundproof_consecutive_skips = 0;
+        }
         let video_id = track.video_id.clone();
         self.request_lyrics(&track);
         self.request_sponsorblock_segments(video_id.clone());
@@ -1538,6 +1750,7 @@ impl App {
         self.playback.diagnostics.clear();
         self.playback.stream_url = None;
         self.playback.stream_copied = false;
+        self.update_soundproof_assessment();
     }
 
     fn request_up_next(
@@ -1842,11 +2055,18 @@ impl App {
             self.play_receiver = None;
             self.player = None;
             self.request_lyrics(&track);
+            self.soundproof_assessed_track = None;
+            if self.soundproof_preserve_skip_chain {
+                self.soundproof_preserve_skip_chain = false;
+            } else {
+                self.soundproof_consecutive_skips = 0;
+            }
             self.playback.track = Some(track);
             self.playback.position = 0.0;
             self.playback.duration = 0.0;
             self.playback.error = None;
             self.playback.stream_url = None;
+            self.update_soundproof_assessment();
         } else {
             let start_paused = matches!(self.playback.status, PlaybackStatus::Paused);
             self.request_play(track, false, None, start_paused);

@@ -136,15 +136,11 @@ async fn load_async(
                 };
             }
             Ok(Ok(None)) => {}
-            Ok(Err(error)) => {
-                if !refresh_due {
-                    return SoundProofLoadResult::Failed(error);
-                }
+            Ok(Err(_error)) => {
+                // Malformed/unreadable cache: attempt download recovery below.
             }
-            Err(error) => {
-                return SoundProofLoadResult::Failed(format!(
-                    "SoundProof cache read task failed: {error}"
-                ));
+            Err(_error) => {
+                // Cache read task failed: attempt download recovery below.
             }
         }
     }

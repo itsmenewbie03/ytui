@@ -120,7 +120,21 @@ impl SoundProofStore {
 }
 
 pub fn parse_dump(bytes: &[u8]) -> Result<ArtistDirectory, String> {
-    let records: Vec<ArtistRecord> =
-        serde_json::from_slice(bytes).map_err(|e| format!("malformed SoundProof dump: {e}"))?;
-    Ok(ArtistDirectory::from_records(records))
+    match serde_json::from_slice::<Vec<ArtistRecord>>(bytes) {
+        Ok(records) => Ok(ArtistDirectory::from_records(records)),
+        Err(error) => {
+            let Ok(values) = serde_json::from_slice::<Vec<serde_json::Value>>(bytes) else {
+                return Err(format!("malformed SoundProof dump: {error}"));
+            };
+            let records = values
+                .into_iter()
+                .filter_map(|value| serde_json::from_value::<ArtistRecord>(value).ok())
+                .collect::<Vec<_>>();
+            if records.is_empty() {
+                Err(format!("malformed SoundProof dump: {error}"))
+            } else {
+                Ok(ArtistDirectory::from_records(records))
+            }
+        }
+    }
 }

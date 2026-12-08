@@ -1,6 +1,7 @@
 use innertube_rs::{
-    FormatFilter, FormatType, GetVideoInfoOptions, Innertube, MusicHomeFeed, MusicSearchResults,
-    NodeListExt, Parser, QualityPreference, SessionOptions,
+    FormatFilter, FormatType, GetVideoInfoOptions, Innertube, MusicAlbumRef, MusicAlbumView,
+    MusicArtistPage, MusicArtistRef, MusicHomeFeed, MusicPlaylistItem, MusicSearchResults,
+    MusicTrackItem, NodeListExt, Parser, QualityPreference, SessionOptions, YTNode,
 };
 use serde_json::{Value, json};
 use std::{collections::HashSet, sync::Arc};
@@ -193,6 +194,34 @@ impl YTMusic {
             top_result: parse_search_top_result(&raw),
             sections,
         })
+    }
+
+    pub async fn get_artist(
+        &self,
+        browse_id: &str,
+    ) -> innertube_rs::error::Result<MusicArtistPage> {
+        let response = self
+            .yt
+            .session
+            .post_innertube_client("YTMUSIC", "/browse", json!({ "browseId": browse_id }))
+            .await?;
+        let raw: Value = response.json().await?;
+        let mut page =
+            innertube_rs::endpoints::music::parse_music_artist_response(browse_id, &raw)?;
+        supplement_artist_page(&raw, &mut page);
+        Ok(page)
+    }
+
+    pub async fn get_album(&self, browse_id: &str) -> innertube_rs::error::Result<MusicAlbumView> {
+        let response = self
+            .yt
+            .session
+            .post_innertube_client("YTMUSIC", "/browse", json!({ "browseId": browse_id }))
+            .await?;
+        let raw: Value = response.json().await?;
+        let mut page = innertube_rs::endpoints::music::parse_music_album_response(browse_id, &raw)?;
+        supplement_album_page(&raw, &mut page);
+        Ok(page)
     }
 
     pub async fn get_up_next(
@@ -436,6 +465,155 @@ impl YTMusic {
         let value: Value = response.json().await?;
         Ok(find_like_count(&value))
     }
+}
+
+/// innertube-rs 0.9 expects artist shelf titles under a nested header, while
+/// the live WEB_REMIX response puts `Top songs` directly on
+/// `musicShelfRenderer.title`. Preserve its header/card parsing and fill the
+/// sections that would otherwise appear empty.
+fn supplement_artist_page(raw: &Value, page: &mut MusicArtistPage) {
+    let Some(sections) = raw
+        .pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents")
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for section in sections {
+        let shelf = section
+            .get("musicShelfRenderer")
+            .or_else(|| section.get("musicCarouselShelfRenderer"))
+            .unwrap_or(section);
+        let title = artist_shelf_title(shelf).unwrap_or_default();
+        if (title.eq_ignore_ascii_case("Songs") || title.eq_ignore_ascii_case("Top songs"))
+            && page.top_songs.is_empty()
+        {
+            page.top_songs = parse_artist_tracks(shelf);
+        } else if title.eq_ignore_ascii_case("Videos") && page.videos.is_empty() {
+            page.videos = parse_artist_tracks(shelf);
+        } else if title.eq_ignore_ascii_case("Featured on") && page.featured_on.is_empty() {
+            page.featured_on = parse_artist_playlists(shelf);
+        }
+    }
+}
+
+/// Current album responses place their header inside the primary column rather
+/// than at the root path consumed by innertube-rs 0.9.
+fn supplement_album_page(raw: &Value, page: &mut MusicAlbumView) {
+    let header = raw
+        .pointer("/contents/twoColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer")
+        .or_else(|| {
+            raw.pointer("/contents/singleColumnBrowseResultsRenderer/tabs/0/tabRenderer/content/sectionListRenderer/contents/0/musicResponsiveHeaderRenderer")
+        });
+    if let Some(header) = header {
+        if page.title.is_empty() {
+            page.title = header
+                .pointer("/title/runs/0/text")
+                .and_then(Value::as_str)
+                .unwrap_or("Untitled Album")
+                .to_owned();
+        }
+        if page.artist.is_none() {
+            page.artist = header
+                .pointer("/straplineTextOne/runs/0/text")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+        }
+        if page.year.is_none() {
+            page.year = header
+                .pointer("/subtitle/runs")
+                .and_then(Value::as_array)
+                .and_then(|runs| {
+                    runs.iter()
+                        .filter_map(|run| run.get("text").and_then(Value::as_str))
+                        .find(|text| text.len() == 4 && text.chars().all(|c| c.is_ascii_digit()))
+                })
+                .map(ToOwned::to_owned);
+        }
+        if page.description.is_none() {
+            page.description = header
+                .pointer("/description/musicDescriptionShelfRenderer/description")
+                .and_then(text_value);
+        }
+        if page.thumbnail.is_none() {
+            page.thumbnail = header
+                .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
+                .and_then(Value::as_array)
+                .and_then(|thumbnails| {
+                    thumbnails
+                        .iter()
+                        .max_by_key(|thumbnail| thumbnail["width"].as_u64().unwrap_or_default())
+                })
+                .and_then(|thumbnail| thumbnail.get("url"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+        }
+    }
+    if let Some(shelf) = raw.pointer(
+        "/contents/twoColumnBrowseResultsRenderer/secondaryContents/sectionListRenderer/contents/0/musicShelfRenderer",
+    ) {
+        let tracks = parse_artist_tracks(shelf);
+        if !tracks.is_empty() {
+            page.tracks = tracks;
+        }
+    }
+}
+
+fn artist_shelf_title(shelf: &Value) -> Option<&str> {
+    shelf
+        .pointer("/title/runs/0/text")
+        .or_else(|| shelf.pointer("/header/musicShelfHeaderRenderer/title/runs/0/text"))
+        .or_else(|| {
+            shelf.pointer("/header/musicCarouselShelfBasicHeaderRenderer/title/runs/0/text")
+        })
+        .and_then(Value::as_str)
+}
+
+fn parse_artist_tracks(shelf: &Value) -> Vec<MusicTrackItem> {
+    Parser::parse_tree(shelf)
+        .find_music_items()
+        .into_iter()
+        .filter_map(|item| {
+            let video_id = item.id.clone().filter(|id| !id.is_empty())?;
+            Some(MusicTrackItem {
+                video_id,
+                title: item.title.clone(),
+                artists: item
+                    .artists
+                    .iter()
+                    .map(|artist| MusicArtistRef {
+                        name: artist.name.clone(),
+                        browse_id: artist.id.clone(),
+                    })
+                    .collect(),
+                album: item.album.clone().map(|title| MusicAlbumRef {
+                    title,
+                    browse_id: item.album_id.clone(),
+                }),
+                duration: item.duration.clone(),
+                duration_ms: item.duration_ms,
+                thumbnail: item.thumbnails.best_url().map(ToOwned::to_owned),
+                is_explicit: item.is_explicit,
+            })
+        })
+        .collect()
+}
+
+fn parse_artist_playlists(shelf: &Value) -> Vec<MusicPlaylistItem> {
+    Parser::parse_tree(shelf)
+        .iter()
+        .filter_map(|node| {
+            let YTNode::MusicCard(card) = node else {
+                return None;
+            };
+            Some(MusicPlaylistItem {
+                browse_id: card.id.clone()?,
+                title: card.title.clone(),
+                author: card.subtitle.clone(),
+                track_count: None,
+                thumbnail: card.thumbnails.best_url().map(ToOwned::to_owned),
+            })
+        })
+        .collect()
 }
 
 fn parse_music_playlist_page(raw: &Value) -> (Vec<UpNextTrack>, Option<String>) {
@@ -1101,6 +1279,114 @@ fn parse_count(value: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn supplements_directly_titled_artist_song_shelf() {
+        let response = json!({
+            "contents": {
+                "singleColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicShelfRenderer": {
+                                            "title": { "runs": [{ "text": "Top songs" }] },
+                                            "contents": [{
+                                                "musicResponsiveListItemRenderer": {
+                                                    "playlistItemData": { "videoId": "song-id" },
+                                                    "flexColumns": [
+                                                        {
+                                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                                "text": { "runs": [{ "text": "Midnight" }] }
+                                                            }
+                                                        },
+                                                        {
+                                                            "musicResponsiveListItemFlexColumnRenderer": {
+                                                                "text": {
+                                                                    "runs": [
+                                                                        {
+                                                                            "text": "Neon Sage",
+                                                                            "navigationEndpoint": {
+                                                                                "browseEndpoint": { "browseId": "UCartist" }
+                                                                            }
+                                                                        },
+                                                                        { "text": " • " },
+                                                                        { "text": "3:45" }
+                                                                    ]
+                                                                }
+                                                            }
+                                                        }
+                                                    ]
+                                                }
+                                            }]
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let mut page = MusicArtistPage::default();
+
+        supplement_artist_page(&response, &mut page);
+
+        assert_eq!(page.top_songs.len(), 1);
+        assert_eq!(page.top_songs[0].video_id, "song-id");
+        assert_eq!(page.top_songs[0].title, "Midnight");
+        assert_eq!(page.top_songs[0].artists[0].name, "Neon Sage");
+        assert_eq!(page.top_songs[0].duration.as_deref(), Some("3:45"));
+    }
+
+    #[test]
+    fn supplements_nested_album_header() {
+        let response = json!({
+            "contents": {
+                "twoColumnBrowseResultsRenderer": {
+                    "tabs": [{
+                        "tabRenderer": {
+                            "content": {
+                                "sectionListRenderer": {
+                                    "contents": [{
+                                        "musicResponsiveHeaderRenderer": {
+                                            "title": { "runs": [{ "text": "After Dark" }] },
+                                            "straplineTextOne": {
+                                                "runs": [{ "text": "Neon Sage" }]
+                                            },
+                                            "subtitle": {
+                                                "runs": [
+                                                    { "text": "Album" },
+                                                    { "text": " • " },
+                                                    { "text": "2026" }
+                                                ]
+                                            },
+                                            "description": {
+                                                "musicDescriptionShelfRenderer": {
+                                                    "description": {
+                                                        "runs": [{ "text": "Debut album" }]
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }]
+                                }
+                            }
+                        }
+                    }]
+                }
+            }
+        });
+        let mut page = MusicAlbumView::default();
+
+        supplement_album_page(&response, &mut page);
+
+        assert_eq!(page.title, "After Dark");
+        assert_eq!(page.artist.as_deref(), Some("Neon Sage"));
+        assert_eq!(page.year.as_deref(), Some("2026"));
+        assert_eq!(page.description.as_deref(), Some("Debut album"));
+    }
 
     #[test]
     fn preserves_playable_playlist_order() {
@@ -1791,5 +2077,54 @@ mod tests {
         assert_eq!(current.video_id, "dHdMAdh4Xgc");
         assert_eq!(current.artist, "Clean Bandit");
         assert_eq!(current.album.as_deref(), Some("New Eyes"));
+    }
+
+    #[tokio::test]
+    #[ignore = "live YouTube Music compatibility probe"]
+    async fn loads_artist_page_from_search_result() {
+        let client = YTMusic::new(None)
+            .await
+            .expect("anonymous client should initialize");
+        let results = client
+            .search("Clean Bandit")
+            .await
+            .expect("artist search should load");
+        let browse_id = results
+            .top_result
+            .filter(|result| result.kind == "Artist")
+            .and_then(|result| result.browse_id)
+            .or_else(|| {
+                results
+                    .sections
+                    .artists
+                    .into_iter()
+                    .find(|artist| artist.name == "Clean Bandit")
+                    .map(|artist| artist.browse_id)
+            })
+            .expect("search should return the artist");
+        let page = client
+            .get_artist(&browse_id)
+            .await
+            .expect("artist page should load");
+
+        assert_eq!(page.name, "Clean Bandit");
+        assert!(!page.top_songs.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "live YouTube Music compatibility probe"]
+    async fn loads_album_page_with_playable_tracks() {
+        let client = YTMusic::new(None)
+            .await
+            .expect("anonymous client should initialize");
+        let page = client
+            .get_album("MPREb_RTEWzwCLDcY")
+            .await
+            .expect("album page should load");
+
+        assert_eq!(page.title, "New Eyes");
+        assert_eq!(page.artist.as_deref(), Some("Clean Bandit"));
+        assert!(!page.tracks.is_empty());
+        assert!(page.tracks.iter().all(|track| !track.video_id.is_empty()));
     }
 }

@@ -99,6 +99,14 @@ impl App {
             " j/k: navigate  l/Enter: content  /: search  P: player  q: quit "
         } else if self.is_home_list() {
             " h/l: shelf  j/k: select  Enter: play  Esc: navigation  P: player "
+        } else if self.album_page.is_some() {
+            " j/k: track  Enter: play album from track  Esc: back  P: player "
+        } else if self.album_view_open() {
+            " Esc: back  /: new search  Space: pause  P: player "
+        } else if self.artist_page.is_some() {
+            " h/l: section  j/k: select  Enter: open/play  Esc: search results  P: player "
+        } else if self.artist_view_open() {
+            " Esc: search results  /: new search  Space: pause  P: player "
         } else if self.is_search_list() {
             " j/k: select  Enter: play  /: search  Space: pause  P: player  Esc: navigation "
         } else if self.is_settings() {
@@ -1804,6 +1812,14 @@ impl App {
     }
 
     fn render_search(&mut self, frame: &mut Frame, area: Rect) {
+        if self.album_view_open() {
+            self.render_album(frame, area);
+            return;
+        }
+        if self.artist_view_open() {
+            self.render_artist(frame, area);
+            return;
+        }
         let accent = self.accent_color();
         let [query_area, results_area] = Layout::default()
             .direction(Direction::Vertical)
@@ -1971,6 +1987,230 @@ impl App {
                 hint_area,
             );
         }
+    }
+
+    fn render_artist(&mut self, frame: &mut Frame, area: Rect) {
+        let accent = self.accent_color();
+        if self.artist_receiver.is_some() {
+            let loading_area = Rect::new(area.x, area.y + area.height / 2, area.width, 1);
+            frame.render_widget(
+                Paragraph::new(format!("{}  Loading artist...", self.spinner_frame()))
+                    .alignment(Alignment::Center)
+                    .style(Style::default().fg(accent)),
+                loading_area,
+            );
+            return;
+        }
+        if let Some(error) = &self.artist_error {
+            let error_area = Rect::new(area.x, area.y + area.height / 2, area.width, 1);
+            frame.render_widget(
+                Paragraph::new(error.as_str())
+                    .alignment(Alignment::Center)
+                    .style(Style::default().fg(Color::Red)),
+                error_area,
+            );
+            return;
+        }
+        let Some(page) = &self.artist_page else {
+            return;
+        };
+        let [header_area, sections_area, items_area] = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(6),
+                Constraint::Length(2),
+                Constraint::Min(3),
+            ])
+            .areas(area);
+        let mut header = vec![Line::styled(
+            page.name.clone(),
+            Style::default().fg(accent).add_modifier(Modifier::BOLD),
+        )];
+        if let Some(subscribers) = &page.subscribers {
+            header.push(Line::styled(
+                subscribers.clone(),
+                Style::default().fg(Color::Gray),
+            ));
+        }
+        if let Some(description) = &page.description {
+            header.push(Line::styled(
+                description.clone(),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(header).wrap(Wrap { trim: true }).block(
+                Block::default()
+                    .title(" Artist ")
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(accent))
+                    .padding(Padding::horizontal(1)),
+            ),
+            header_area,
+        );
+        let section_tabs = page
+            .shelves
+            .iter()
+            .enumerate()
+            .flat_map(|(index, shelf)| {
+                let style = if index == self.artist_shelf {
+                    Style::default().fg(accent).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::DarkGray)
+                };
+                [
+                    Span::styled(format!(" {} ", shelf.title), style),
+                    Span::raw(" "),
+                ]
+            })
+            .collect::<Vec<_>>();
+        frame.render_widget(Paragraph::new(Line::from(section_tabs)), sections_area);
+        let Some(shelf) = page.shelves.get(self.artist_shelf) else {
+            frame.render_widget(
+                Paragraph::new("No artist content found.")
+                    .alignment(Alignment::Center)
+                    .style(Style::default().fg(Color::DarkGray)),
+                items_area,
+            );
+            return;
+        };
+        let focused = self.focus == Focus::Content;
+        let items = shelf.items.iter().map(|item| {
+            ListItem::new(vec![
+                Line::styled(item.title(), Style::default().add_modifier(Modifier::BOLD)),
+                Line::styled(
+                    format!("{} - {}", item.kind(), item.detail()),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ])
+        });
+        frame.render_stateful_widget(
+            List::new(items)
+                .block(
+                    Block::default()
+                        .title(format!(" {} ", shelf.title))
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(if focused {
+                            accent
+                        } else {
+                            Color::DarkGray
+                        })),
+                )
+                .highlight_symbol("│ ")
+                .highlight_style(Style::default().fg(accent).add_modifier(Modifier::BOLD))
+                .repeat_highlight_symbol(true),
+            items_area,
+            &mut self.artist_state,
+        );
+    }
+
+    fn render_album(&mut self, frame: &mut Frame, area: Rect) {
+        let accent = self.accent_color();
+        if self.album_receiver.is_some() {
+            let loading_area = Rect::new(area.x, area.y + area.height / 2, area.width, 1);
+            frame.render_widget(
+                Paragraph::new(format!("{}  Loading album...", self.spinner_frame()))
+                    .alignment(Alignment::Center)
+                    .style(Style::default().fg(accent)),
+                loading_area,
+            );
+            return;
+        }
+        if let Some(error) = &self.album_error {
+            let error_area = Rect::new(area.x, area.y + area.height / 2, area.width, 1);
+            frame.render_widget(
+                Paragraph::new(error.as_str())
+                    .alignment(Alignment::Center)
+                    .style(Style::default().fg(Color::Red)),
+                error_area,
+            );
+            return;
+        }
+        let Some(page) = &self.album_page else {
+            return;
+        };
+        let [header_area, tracks_area] = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(6), Constraint::Min(3)])
+            .areas(area);
+        let mut metadata = page.artist.clone();
+        if let Some(year) = &page.year {
+            metadata.push_str(" · ");
+            metadata.push_str(year);
+        }
+        metadata.push_str(&format!(" · {} tracks", page.tracks.len()));
+        let mut header = vec![
+            Line::styled(
+                page.title.clone(),
+                Style::default().fg(accent).add_modifier(Modifier::BOLD),
+            ),
+            Line::styled(metadata, Style::default().fg(Color::Gray)),
+        ];
+        if let Some(description) = &page.description {
+            header.push(Line::styled(
+                description.clone(),
+                Style::default().fg(Color::DarkGray),
+            ));
+        }
+        frame.render_widget(
+            Paragraph::new(header).wrap(Wrap { trim: true }).block(
+                Block::default()
+                    .title(" Album ")
+                    .borders(Borders::ALL)
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::default().fg(accent))
+                    .padding(Padding::horizontal(1)),
+            ),
+            header_area,
+        );
+        if page.tracks.is_empty() {
+            frame.render_widget(
+                Paragraph::new("This album has no playable tracks.")
+                    .alignment(Alignment::Center)
+                    .style(Style::default().fg(Color::DarkGray)),
+                tracks_area,
+            );
+            return;
+        }
+        let focused = self.focus == Focus::Content;
+        let tracks = page.tracks.iter().enumerate().map(|(index, track)| {
+            let duration = track
+                .duration
+                .as_deref()
+                .map(|duration| format!(" · {duration}"))
+                .unwrap_or_default();
+            ListItem::new(vec![
+                Line::styled(
+                    format!("{}. {}", index + 1, track.title),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                Line::styled(
+                    format!("{}{}", track.artist, duration),
+                    Style::default().fg(Color::DarkGray),
+                ),
+            ])
+        });
+        frame.render_stateful_widget(
+            List::new(tracks)
+                .block(
+                    Block::default()
+                        .title(" Tracks ")
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(Style::default().fg(if focused {
+                            accent
+                        } else {
+                            Color::DarkGray
+                        })),
+                )
+                .highlight_symbol("│ ")
+                .highlight_style(Style::default().fg(accent).add_modifier(Modifier::BOLD))
+                .repeat_highlight_symbol(true),
+            tracks_area,
+            &mut self.album_state,
+        );
     }
 
     fn render_notification(&self, frame: &mut Frame) {

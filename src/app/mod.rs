@@ -229,8 +229,6 @@ struct App {
     soundproof_state: SoundProofState,
     soundproof_assessment: ArtistAssessment,
     soundproof_assessed_track: Option<String>,
-    soundproof_consecutive_skips: usize,
-    soundproof_preserve_skip_chain: bool,
     animation_started: Instant,
     last_watch_report: Option<Instant>,
 }
@@ -358,8 +356,6 @@ impl App {
             soundproof_state: SoundProofState::default(),
             soundproof_assessment: ArtistAssessment::unavailable(),
             soundproof_assessed_track: None,
-            soundproof_consecutive_skips: 0,
-            soundproof_preserve_skip_chain: false,
             animation_started: Instant::now(),
             last_watch_report: None,
         }
@@ -1042,13 +1038,14 @@ impl App {
                     .last()
                     .map(|track| track.video_id.clone())
                     .unwrap_or_else(|| first.video_id.clone());
-                self.request_play(first, false, None, false);
                 self.playback.queue = tracks;
                 self.playback.queue_index = Some(0);
                 self.up_next_state.select(Some(0));
+                self.request_play(first, false, None, false);
                 self.request_up_next(last_video_id, None, UpNextLoadMode::Append);
                 self.notification =
                     Some(Notification::info("Playlist", format!("Playing {title}")));
+                self.maybe_soundproof_skip();
             }
             Ok(Err(error)) => {
                 self.playlist_receiver = None;
@@ -1079,6 +1076,7 @@ impl App {
                 self.playback.queue_error = None;
                 if matches!(self.up_next_mode, UpNextLoadMode::Append) {
                     append_automix(&mut self.playback.queue, queue);
+                    self.maybe_soundproof_skip();
                     return;
                 }
                 let current_track = self.playback.track.clone();
@@ -1126,6 +1124,7 @@ impl App {
                 }
                 self.up_next_state.select(self.playback.queue_index);
                 self.up_next_move = false;
+                self.maybe_soundproof_skip();
             }
             Ok(Err(error)) => {
                 self.up_next_receiver = None;
@@ -1389,7 +1388,7 @@ impl App {
         self.soundproof_loader.poll(&mut self.soundproof_state);
         let directory_now = self.soundproof_state.directory.is_some();
         let directory_became_available = !had_directory && directory_now;
-        self.refresh_soundproof_assessment(false, directory_became_available);
+        self.refresh_soundproof_assessment(directory_became_available, directory_became_available);
     }
 
     fn update_soundproof_assessment(&mut self) {
@@ -1411,7 +1410,6 @@ impl App {
         let Some(track) = self.playback.track.as_ref() else {
             self.soundproof_assessment = ArtistAssessment::unknown();
             self.soundproof_assessed_track = None;
-            self.soundproof_consecutive_skips = 0;
             return;
         };
 
@@ -1447,41 +1445,52 @@ impl App {
 
     fn maybe_soundproof_skip(&mut self) {
         if !self.config.soundproof.enabled || !self.config.soundproof.auto_skip {
-            self.soundproof_consecutive_skips = 0;
             return;
         }
         if self.soundproof_assessment.status != ArtistStatus::Ai {
-            self.soundproof_consecutive_skips = 0;
             return;
         }
-        if self.soundproof_consecutive_skips >= 5 {
-            self.notification = Some(Notification::warning(
-                "SoundProof",
-                "Stopped auto-skipping after several flagged tracks.",
-            ));
-            return;
-        }
-        let Some(artist) = self.soundproof_assessment.artist.as_ref() else {
+        let Some(current_index) = self.playback.queue_index else {
             return;
         };
-        // Avoid skipping if there's nowhere to go.
-        let has_next = self
-            .playback
-            .queue_index
-            .is_some_and(|i| i + 1 < self.playback.queue.len());
-        if !has_next {
+        if current_index + 1 >= self.playback.queue.len() {
             return;
         }
-        self.soundproof_consecutive_skips += 1;
-        self.soundproof_preserve_skip_chain = true;
-        let percent = artist.ai_vote_percent();
-        if self.config.soundproof.show_toast_on_skip {
-            self.notification = Some(Notification::info(
-                "Skipped (SoundProof)",
-                format!("{} — flagged AI ({}%)", artist.name, percent),
+        let Some(target_index) = self.soundproof_skip_target(current_index) else {
+            self.notification = Some(Notification::warning(
+                "SoundProof",
+                "No non-AI tracks left in the queue.",
             ));
+            return;
+        };
+        let skipped = target_index.saturating_sub(current_index + 1);
+        if self.config.soundproof.show_toast_on_skip {
+            let artist = self
+                .soundproof_assessment
+                .artist
+                .as_ref()
+                .map_or("AI artist", |artist| artist.name.as_str());
+            let message = if skipped == 0 {
+                format!("Skipping {artist} — flagged AI.")
+            } else {
+                format!("Skipping {artist} and {skipped} more AI track(s).")
+            };
+            self.notification = Some(Notification::info("Skipped (SoundProof)", message));
         }
-        self.next_track();
+        self.move_queue_index(target_index);
+    }
+
+    /// Index of the first queued track after `current_index` that is not AI-flagged.
+    fn soundproof_skip_target(&self, current_index: usize) -> Option<usize> {
+        let directory = self.soundproof_state.directory.as_ref()?;
+        let policy = self.soundproof_policy();
+        (current_index + 1..self.playback.queue.len()).find(|&index| {
+            let track = &self.playback.queue[index];
+            policy
+                .assess_credit(Some(directory), Some(&track.artist))
+                .status
+                != ArtistStatus::Ai
+        })
     }
 
     fn toggle_sponsorblock_category(&mut self) {
@@ -1714,11 +1723,6 @@ impl App {
         self.playback.watch_tracking = None;
         self.last_watch_report = None;
         self.soundproof_assessed_track = None;
-        if self.soundproof_preserve_skip_chain {
-            self.soundproof_preserve_skip_chain = false;
-        } else {
-            self.soundproof_consecutive_skips = 0;
-        }
         let video_id = track.video_id.clone();
         self.request_lyrics(&track);
         self.request_sponsorblock_segments(video_id.clone());
@@ -2056,11 +2060,6 @@ impl App {
             self.player = None;
             self.request_lyrics(&track);
             self.soundproof_assessed_track = None;
-            if self.soundproof_preserve_skip_chain {
-                self.soundproof_preserve_skip_chain = false;
-            } else {
-                self.soundproof_consecutive_skips = 0;
-            }
             self.playback.track = Some(track);
             self.playback.position = 0.0;
             self.playback.duration = 0.0;

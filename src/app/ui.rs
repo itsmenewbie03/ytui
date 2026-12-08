@@ -1467,6 +1467,9 @@ impl App {
             status,
         );
         let current = self.playback.queue_index;
+        let soundproof_enabled = self.config.soundproof.enabled;
+        let soundproof_policy = self.soundproof_policy();
+        let soundproof_directory = self.soundproof_state.directory.as_ref();
         let items = self
             .playback
             .queue
@@ -1480,23 +1483,32 @@ impl App {
                     }
                     _ => track.artist.clone(),
                 };
+                let is_slop = soundproof_enabled
+                    && soundproof_policy
+                        .assess_credit(soundproof_directory, Some(&track.artist))
+                        .status
+                        == ArtistStatus::Ai;
+                let mut title_spans = vec![
+                    Span::styled(
+                        if is_current {
+                            "  ".to_owned()
+                        } else {
+                            format!("{:02}  ", index + 1)
+                        },
+                        Style::default().fg(if is_current { accent } else { Color::DarkGray }),
+                    ),
+                    Span::styled(
+                        track.title.clone(),
+                        Style::default()
+                            .fg(if is_current { accent } else { Color::White })
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if is_slop {
+                    title_spans.push(slop_label());
+                }
                 ListItem::new(vec![
-                    Line::from(vec![
-                        Span::styled(
-                            if is_current {
-                                "  ".to_owned()
-                            } else {
-                                format!("{:02}  ", index + 1)
-                            },
-                            Style::default().fg(if is_current { accent } else { Color::DarkGray }),
-                        ),
-                        Span::styled(
-                            track.title.clone(),
-                            Style::default()
-                                .fg(if is_current { accent } else { Color::White })
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]),
+                    Line::from(title_spans),
                     Line::styled(
                         format!("    {detail}"),
                         Style::default().fg(Color::DarkGray),
@@ -1624,10 +1636,7 @@ impl App {
                     });
                 let mut title_line = vec![Span::styled(item.title.clone(), title_style)];
                 if is_slop {
-                    title_line.push(Span::styled(
-                        "  [ AI Slop ]",
-                        Style::default().fg(Color::Red),
-                    ));
+                    title_line.push(slop_label());
                 }
                 ListItem::new(vec![
                     Line::from(title_line),
@@ -2326,6 +2335,10 @@ fn wrap_text(message: &str, max_width: usize) -> Vec<String> {
         lines.push(String::new());
     }
     lines
+}
+
+fn slop_label() -> Span<'static> {
+    Span::styled("  [ AI Slop ]", Style::default().fg(Color::Red))
 }
 
 fn format_soundproof_label(assessment: &ArtistAssessment, loading_without_data: bool) -> String {

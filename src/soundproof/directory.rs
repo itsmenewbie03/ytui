@@ -1,10 +1,13 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::ArtistRecord;
 
 #[derive(Clone, Debug, Default)]
 pub struct ArtistDirectory {
+    /// Artists from the daily dump.
     by_id: HashMap<String, ArtistRecord>,
+    /// Live SoundProof server votes layered over the dump for a limited time.
+    overrides: HashMap<String, ArtistRecord>,
 }
 
 impl ArtistDirectory {
@@ -19,14 +22,39 @@ impl ArtistDirectory {
             }
             by_id.insert(record.id.clone(), record);
         }
-        Self { by_id }
+        Self {
+            by_id,
+            overrides: HashMap::new(),
+        }
     }
 
     pub fn find_by_id(&self, id: &str) -> Option<ArtistRecord> {
         if id.is_empty() {
             return None;
         }
-        self.by_id.get(id).cloned()
+        self.overrides
+            .get(id)
+            .or_else(|| self.by_id.get(id))
+            .cloned()
+    }
+
+    /// Replaces the live vote overrides, dropping any that expired or disappeared.
+    pub fn sync_overrides(&mut self, records: impl IntoIterator<Item = ArtistRecord>) {
+        let records = records
+            .into_iter()
+            .filter(|record| {
+                !record.platform.as_deref().is_some_and(|p| p != "music")
+                    && !record.id.trim().is_empty()
+            })
+            .collect::<Vec<_>>();
+        let ids = records
+            .iter()
+            .map(|record| record.id.clone())
+            .collect::<HashSet<_>>();
+        self.overrides.retain(|id, _| ids.contains(id));
+        for record in records {
+            self.overrides.insert(record.id.clone(), record);
+        }
     }
 
     #[allow(dead_code)]

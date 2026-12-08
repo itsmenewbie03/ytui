@@ -4,7 +4,7 @@ use super::{
 use crate::app::model::{Focus, NotificationMode, PlaybackStatus, Screen};
 use crate::config::{MiniPlayerLayout, SponsorBlockCategory};
 use crate::lyrics::{LyricLine, Lyrics, LyricsTiming};
-use crate::soundproof::{ArtistAssessment, ArtistStatus, status_label};
+use crate::soundproof::{ArtistAssessment, ArtistStatus, LiveState, status_label};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -1015,22 +1015,26 @@ impl App {
             ),
             _ => unreachable!(),
         }
+        let mut help_text = match (self.player_tab, self.up_next_move) {
+            (0, _) => {
+                " h/l or Tab: section  j/k: scroll  r: refresh lyrics  Space: pause  [/] seek  c: copy link  Esc/P: back  q: quit "
+            }
+            (1, true) => {
+                " MOVE MODE  j/k: move  v, Enter, or Esc: keep  h/l or Tab: section  q: quit "
+            }
+            (1, false) => {
+                " h/l or Tab: section  j/k: select  Enter: play  v: move  N: play next  c: copy link  Esc/P: back  q: quit "
+            }
+            _ => {
+                " h/l or Tab: section  Space: pause  [/] seek  c: copy link  n/p: track  Esc/P: back  q: quit "
+            }
+        }
+        .to_owned();
+        if self.config.soundproof.enabled {
+            help_text.push_str("  H/A: vote SoundProof  R: refresh votes ");
+        }
         frame.render_widget(
-            Paragraph::new(match (self.player_tab, self.up_next_move) {
-                (0, _) => {
-                    " h/l or Tab: section  j/k: scroll  r: refresh lyrics  Space: pause  [/] seek  c: copy link  Esc/P: back  q: quit "
-                }
-                (1, true) => {
-                    " MOVE MODE  j/k: move  v, Enter, or Esc: keep  h/l or Tab: section  q: quit "
-                }
-                (1, false) => {
-                    " h/l or Tab: section  j/k: select  Enter: play  v: move  N: play next  c: copy link  Esc/P: back  q: quit "
-                }
-                _ => {
-                    " h/l or Tab: section  Space: pause  [/] seek  c: copy link  n/p: track  Esc/P: back  q: quit "
-                }
-            })
-            .style(Style::default().fg(Color::DarkGray)),
+            Paragraph::new(help_text).style(Style::default().fg(Color::DarkGray)),
             help,
         );
     }
@@ -1073,9 +1077,10 @@ impl App {
         let Some(track) = &self.playback.track else {
             return;
         };
-        let [title, artist, album_area, _spacer, details] = Layout::default()
+        let [title, artist, album_area, soundproof_area, _spacer, details] = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
+                Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(1),
@@ -1100,6 +1105,9 @@ impl App {
                 Paragraph::new(album).style(Style::default().fg(Color::DarkGray)),
                 album_area,
             );
+        }
+        if let Some(votes) = self.soundproof_vote_line() {
+            frame.render_widget(Paragraph::new(votes), soundproof_area);
         }
         let mut detail = format!(
             "{} views   {} likes",
@@ -1330,6 +1338,63 @@ impl App {
             &self.soundproof_assessment,
             self.soundproof_state.loading && self.soundproof_state.directory.is_none(),
         ))
+    }
+
+    fn soundproof_vote_line(&self) -> Option<Line<'static>> {
+        if !self.config.soundproof.enabled || self.playback.track.is_none() {
+            return None;
+        }
+        let live = &self.soundproof_live;
+        let dim = Style::default().fg(Color::DarkGray);
+        let mut spans = vec![Span::styled("SoundProof ", dim)];
+        if live.voting() {
+            spans.push(Span::styled(
+                "submitting vote…",
+                Style::default().fg(Color::Yellow),
+            ));
+            return Some(Line::from(spans));
+        }
+        match live.state() {
+            LiveState::Loading => spans.push(Span::styled("checking votes…", dim)),
+            LiveState::Failed => {
+                spans.push(Span::styled("live votes unavailable  ·  R to retry", dim))
+            }
+            LiveState::Idle => spans.push(Span::styled("R to check votes", dim)),
+            LiveState::Ready => match live.status() {
+                Some(status) => {
+                    let vote_style = if status.human_votes == 0 && status.ai_votes == 0 {
+                        dim
+                    } else if status.ai_votes >= status.human_votes {
+                        Style::default().fg(Color::Red)
+                    } else {
+                        Style::default().fg(Color::Green)
+                    };
+                    spans.push(Span::styled(
+                        format!(
+                            "votes: {} human · {} AI",
+                            status.human_votes, status.ai_votes
+                        ),
+                        vote_style,
+                    ));
+                    if let Some(my_vote) = status.my_vote {
+                        spans.push(Span::styled(
+                            format!("  ·  your vote: {}", my_vote.label()),
+                            Style::default().fg(Color::Yellow),
+                        ));
+                    }
+                    if status.verified {
+                        spans.push(Span::styled("  ·  vote locked (verified)", dim));
+                    } else {
+                        spans.push(Span::styled("  ·  H: human  A: AI", dim));
+                    }
+                }
+                None => {
+                    spans.push(Span::styled("no community votes yet", dim));
+                    spans.push(Span::styled("  ·  H: human  A: AI", dim));
+                }
+            },
+        }
+        Some(Line::from(spans))
     }
 
     fn soundproof_now_playing_short_label(&self) -> Option<String> {

@@ -15,7 +15,8 @@ use crate::scraper::ytmusic::{
     YTMusicSearchResults,
 };
 use crate::soundproof::{
-    AiDetectionPolicy, ArtistAssessment, ArtistStatus, SoundProofLoader, SoundProofState,
+    AiDetectionPolicy, ArtistAssessment, ArtistStatus, LiveState, SoundProofLive, SoundProofLoader,
+    SoundProofState, VoteSide, VoteTarget,
 };
 use crate::sponsorblock::{Segment, SponsorBlockClient, skip_target};
 use color_eyre::eyre::{Context, Result};
@@ -229,6 +230,7 @@ struct App {
     soundproof_state: SoundProofState,
     soundproof_assessment: ArtistAssessment,
     soundproof_assessed_track: Option<String>,
+    soundproof_live: SoundProofLive,
     animation_started: Instant,
     last_watch_report: Option<Instant>,
 }
@@ -356,6 +358,7 @@ impl App {
             soundproof_state: SoundProofState::default(),
             soundproof_assessment: ArtistAssessment::unavailable(),
             soundproof_assessed_track: None,
+            soundproof_live: SoundProofLive::new(),
             animation_started: Instant::now(),
             last_watch_report: None,
         }
@@ -478,6 +481,9 @@ impl App {
                             self.toggle_up_next_move_mode();
                         }
                         KeyCode::Char('N') if self.player_tab == 1 => self.play_next_upcoming(),
+                        KeyCode::Char('H') => self.vote_soundproof(VoteSide::Human),
+                        KeyCode::Char('A') => self.vote_soundproof(VoteSide::Ai),
+                        KeyCode::Char('R') => self.reload_soundproof_live_status(),
                         KeyCode::Char(' ') => self.toggle_pause(),
                         KeyCode::Char('[') => self.seek(-10.0),
                         KeyCode::Char(']') => self.seek(10.0),
@@ -1386,9 +1392,99 @@ impl App {
         self.soundproof_loader
             .request(&self.runtime, &mut self.soundproof_state);
         self.soundproof_loader.poll(&mut self.soundproof_state);
+        self.soundproof_live.poll(&self.runtime);
+        self.apply_soundproof_overrides();
+        if let Some(error) = self.soundproof_live.take_error() {
+            self.notification = Some(Notification::warning("SoundProof", error));
+        }
         let directory_now = self.soundproof_state.directory.is_some();
         let directory_became_available = !had_directory && directory_now;
         self.refresh_soundproof_assessment(directory_became_available, directory_became_available);
+        if self.screen == Screen::Player {
+            self.load_soundproof_live_status();
+        }
+    }
+
+    /// Layers the non-expired SoundProof server votes over the daily dump.
+    fn apply_soundproof_overrides(&mut self) {
+        let overrides = self.soundproof_live.active_overrides();
+        let Some(directory) = self.soundproof_state.directory.as_mut() else {
+            return;
+        };
+        directory.sync_overrides(overrides);
+    }
+
+    /// Reads live votes for the current artist while the player is open.
+    fn load_soundproof_live_status(&mut self) {
+        let Some(target) = self.soundproof_vote_target() else {
+            return;
+        };
+        self.soundproof_live.load_status(&self.runtime, target);
+    }
+
+    fn reload_soundproof_live_status(&mut self) {
+        if !self.config.soundproof.enabled {
+            return;
+        }
+        let Some(target) = self.soundproof_vote_target() else {
+            return;
+        };
+        self.soundproof_live.reload_status(&self.runtime, target);
+        self.notification = Some(Notification::info(
+            "SoundProof",
+            "Refreshing artist votes...",
+        ));
+    }
+
+    fn soundproof_vote_target(&self) -> Option<VoteTarget> {
+        VoteTarget::from_assessment(
+            &self.soundproof_assessment,
+            self.playback
+                .track
+                .as_ref()
+                .map(|track| track.artist.as_str()),
+        )
+    }
+
+    fn vote_soundproof(&mut self, side: VoteSide) {
+        if !self.config.soundproof.enabled {
+            return;
+        }
+        if self.soundproof_live.state() != LiveState::Ready {
+            self.notification = Some(Notification::warning(
+                "SoundProof",
+                "Votes are still loading for this track.",
+            ));
+            return;
+        }
+        if self.soundproof_votes_locked() {
+            self.notification = Some(Notification::warning(
+                "SoundProof",
+                "This artist is verified; voting is closed.",
+            ));
+            return;
+        }
+        if !self.soundproof_live.vote(&self.runtime, side) {
+            return;
+        }
+        self.notification = Some(Notification::info(
+            "SoundProof",
+            format!(
+                "Vote sent: {}. Voting the same side again removes it.",
+                side.label()
+            ),
+        ));
+    }
+
+    fn soundproof_votes_locked(&self) -> bool {
+        self.soundproof_live
+            .status()
+            .is_some_and(|status| status.verified)
+            || self
+                .soundproof_assessment
+                .artist
+                .as_ref()
+                .is_some_and(|artist| artist.verified)
     }
 
     fn update_soundproof_assessment(&mut self) {

@@ -20,7 +20,6 @@ fn credit_separator() -> &'static Regex {
     })
 }
 
-#[allow(dead_code)]
 pub fn display_name(name: &str) -> String {
     let trimmed = name.trim();
     let without_topic = topic_suffix().replace(trimmed, "");

@@ -1,5 +1,6 @@
 use crate::scraper::ytmusic::{WatchTracking, YTMusicHomeFeed, YTMusicSearchResults};
 use crate::spectrum::SPECTRUM_BANDS;
+use innertube_rs::{MusicAlbumView, MusicArtistPage, MusicTrackItem};
 use ratatui::style::Color;
 use std::time::{Duration, Instant};
 
@@ -128,6 +129,78 @@ impl SearchItem {
             }
             "Artist" => Some(self.title.as_str()).filter(|credit| !credit.is_empty()),
             _ => None,
+        }
+    }
+}
+
+pub(super) struct ArtistPage {
+    pub(super) name: String,
+    pub(super) description: Option<String>,
+    pub(super) subscribers: Option<String>,
+    pub(super) shelves: Vec<ArtistShelf>,
+}
+
+pub(super) struct AlbumPage {
+    pub(super) title: String,
+    pub(super) artist: String,
+    pub(super) year: Option<String>,
+    pub(super) description: Option<String>,
+    pub(super) tracks: Vec<PlaybackTrack>,
+}
+
+pub(super) struct ArtistShelf {
+    pub(super) title: &'static str,
+    pub(super) items: Vec<ArtistEntry>,
+}
+
+#[derive(Clone)]
+pub(super) enum ArtistEntry {
+    Track {
+        kind: &'static str,
+        track: PlaybackTrack,
+    },
+    Album {
+        browse_id: String,
+        title: String,
+        detail: String,
+    },
+    Playlist {
+        browse_id: String,
+        title: String,
+        detail: String,
+    },
+    Artist {
+        browse_id: String,
+        title: String,
+        detail: String,
+    },
+}
+
+impl ArtistEntry {
+    pub(super) fn kind(&self) -> &'static str {
+        match self {
+            Self::Track { kind, .. } => kind,
+            Self::Album { .. } => "Album",
+            Self::Playlist { .. } => "Playlist",
+            Self::Artist { .. } => "Artist",
+        }
+    }
+
+    pub(super) fn title(&self) -> &str {
+        match self {
+            Self::Track { track, .. } => &track.title,
+            Self::Album { title, .. }
+            | Self::Playlist { title, .. }
+            | Self::Artist { title, .. } => title,
+        }
+    }
+
+    pub(super) fn detail(&self) -> &str {
+        match self {
+            Self::Track { track, .. } => &track.artist,
+            Self::Album { detail, .. }
+            | Self::Playlist { detail, .. }
+            | Self::Artist { detail, .. } => detail,
         }
     }
 }
@@ -441,13 +514,264 @@ pub(super) fn search_items(results: YTMusicSearchResults) -> Vec<SearchItem> {
     items
 }
 
+pub(super) fn artist_page(page: MusicArtistPage) -> ArtistPage {
+    let artist_name = page.name.clone();
+    let mut shelves = Vec::new();
+    push_artist_tracks(&mut shelves, "Top songs", "Song", page.top_songs);
+    push_artist_tracks(&mut shelves, "Videos", "Video", page.videos);
+    if !page.albums.is_empty() {
+        shelves.push(ArtistShelf {
+            title: "Albums",
+            items: page
+                .albums
+                .into_iter()
+                .map(|album| ArtistEntry::Album {
+                    browse_id: album.browse_id,
+                    title: album.title,
+                    detail: album_detail(album.artist, album.year, &artist_name),
+                })
+                .collect(),
+        });
+    }
+    if !page.singles.is_empty() {
+        shelves.push(ArtistShelf {
+            title: "Singles & EPs",
+            items: page
+                .singles
+                .into_iter()
+                .map(|album| ArtistEntry::Album {
+                    browse_id: album.browse_id,
+                    title: album.title,
+                    detail: album_detail(album.artist, album.year, &artist_name),
+                })
+                .collect(),
+        });
+    }
+    if !page.featured_on.is_empty() {
+        shelves.push(ArtistShelf {
+            title: "Featured on",
+            items: page
+                .featured_on
+                .into_iter()
+                .map(|playlist| ArtistEntry::Playlist {
+                    browse_id: playlist.browse_id,
+                    title: playlist.title,
+                    detail: playlist
+                        .author
+                        .unwrap_or_else(|| "YouTube Music".to_owned()),
+                })
+                .collect(),
+        });
+    }
+    if !page.similar_artists.is_empty() {
+        shelves.push(ArtistShelf {
+            title: "Similar artists",
+            items: page
+                .similar_artists
+                .into_iter()
+                .map(|artist| ArtistEntry::Artist {
+                    browse_id: artist.browse_id,
+                    title: artist.name,
+                    detail: artist.subscribers.unwrap_or_default(),
+                })
+                .collect(),
+        });
+    }
+    ArtistPage {
+        name: page.name,
+        description: page.description,
+        subscribers: page.subscribers,
+        shelves,
+    }
+}
+
+pub(super) fn album_page(page: MusicAlbumView) -> AlbumPage {
+    let artist = page
+        .artist
+        .clone()
+        .unwrap_or_else(|| "Unknown artist".to_owned());
+    let tracks = page
+        .tracks
+        .into_iter()
+        .map(|track| {
+            let mut track = music_track(track);
+            if track.artist == "Unknown artist" {
+                track.artist.clone_from(&artist);
+            }
+            if track.album.is_none() {
+                track.album = Some(page.title.clone());
+            }
+            track
+        })
+        .collect();
+    AlbumPage {
+        title: page.title,
+        artist,
+        year: page.year,
+        description: page.description,
+        tracks,
+    }
+}
+
+fn push_artist_tracks(
+    shelves: &mut Vec<ArtistShelf>,
+    title: &'static str,
+    kind: &'static str,
+    tracks: Vec<MusicTrackItem>,
+) {
+    if tracks.is_empty() {
+        return;
+    }
+    shelves.push(ArtistShelf {
+        title,
+        items: tracks
+            .into_iter()
+            .map(|track| ArtistEntry::Track {
+                kind,
+                track: music_track(track),
+            })
+            .collect(),
+    });
+}
+
+fn music_track(track: MusicTrackItem) -> PlaybackTrack {
+    let artist = track
+        .artists
+        .into_iter()
+        .map(|artist| artist.name)
+        .collect::<Vec<_>>()
+        .join(", ");
+    PlaybackTrack {
+        video_id: track.video_id,
+        title: track.title,
+        artist: if artist.is_empty() {
+            "Unknown artist".to_owned()
+        } else {
+            artist
+        },
+        album: track.album.map(|album| album.title),
+        art_url: track.thumbnail,
+        duration: track.duration,
+        views: None,
+        likes: None,
+    }
+}
+
+fn album_detail(artist: Option<String>, year: Option<String>, fallback_artist: &str) -> String {
+    match (artist, year) {
+        (Some(artist), Some(year)) => format!("{artist} · {year}"),
+        (Some(artist), None) => artist,
+        (None, Some(year)) => format!("{fallback_artist} · {year}"),
+        (None, None) => fallback_artist.to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::scraper::ytmusic::{HomePlayTarget, MusicSearchTopResult};
     use innertube_rs::{
-        MusicHomeFeed, MusicPlaylistItem, MusicSearchResults, MusicShelf, MusicTrackItem,
+        MusicAlbumItem, MusicAlbumRef, MusicAlbumView, MusicArtistItem, MusicArtistPage,
+        MusicArtistRef, MusicHomeFeed, MusicPlaylistItem, MusicSearchResults, MusicShelf,
+        MusicTrackItem,
     };
+
+    #[test]
+    fn maps_artist_page_sections_and_playable_tracks() {
+        let page = artist_page(MusicArtistPage {
+            id: "UCartist".to_owned(),
+            name: "Neon Sage".to_owned(),
+            description: Some("Electronic pop".to_owned()),
+            subscribers: Some("1.2M subscribers".to_owned()),
+            top_songs: vec![MusicTrackItem {
+                video_id: "song-id".to_owned(),
+                title: "Midnight".to_owned(),
+                artists: vec![MusicArtistRef {
+                    name: "Neon Sage".to_owned(),
+                    browse_id: Some("UCartist".to_owned()),
+                }],
+                album: Some(MusicAlbumRef {
+                    title: "After Dark".to_owned(),
+                    browse_id: Some("MPREalbum".to_owned()),
+                }),
+                duration: Some("3:45".to_owned()),
+                thumbnail: Some("https://example.com/song.jpg".to_owned()),
+                ..Default::default()
+            }],
+            albums: vec![MusicAlbumItem {
+                browse_id: "MPREalbum".to_owned(),
+                title: "After Dark".to_owned(),
+                artist: Some("Neon Sage".to_owned()),
+                year: Some("2026".to_owned()),
+                ..Default::default()
+            }],
+            similar_artists: vec![MusicArtistItem {
+                browse_id: "UCsimilar".to_owned(),
+                name: "Blue Static".to_owned(),
+                subscribers: Some("42K subscribers".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        assert_eq!(page.name, "Neon Sage");
+        assert_eq!(page.shelves.len(), 3);
+        assert_eq!(page.shelves[0].title, "Top songs");
+        let ArtistEntry::Track { kind, track } = &page.shelves[0].items[0] else {
+            panic!("top song should stay playable");
+        };
+        assert_eq!(*kind, "Song");
+        assert_eq!(track.video_id, "song-id");
+        assert_eq!(track.artist, "Neon Sage");
+        assert_eq!(track.album.as_deref(), Some("After Dark"));
+        assert_eq!(track.duration.as_deref(), Some("3:45"));
+        assert_eq!(page.shelves[1].items[0].detail(), "Neon Sage · 2026");
+        let ArtistEntry::Artist { browse_id, .. } = &page.shelves[2].items[0] else {
+            panic!("similar artist should remain browsable");
+        };
+        assert_eq!(browse_id, "UCsimilar");
+    }
+
+    #[test]
+    fn omits_empty_artist_sections() {
+        let page = artist_page(MusicArtistPage {
+            name: "Empty Artist".to_owned(),
+            videos: vec![MusicTrackItem {
+                video_id: "video-id".to_owned(),
+                title: "Only Video".to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        assert_eq!(page.shelves.len(), 1);
+        assert_eq!(page.shelves[0].title, "Videos");
+        assert_eq!(page.shelves[0].items[0].kind(), "Video");
+    }
+
+    #[test]
+    fn maps_album_tracks_with_header_fallbacks() {
+        let page = album_page(MusicAlbumView {
+            browse_id: "MPREalbum".to_owned(),
+            title: "After Dark".to_owned(),
+            artist: Some("Neon Sage".to_owned()),
+            year: Some("2026".to_owned()),
+            description: Some("Debut album".to_owned()),
+            tracks: vec![MusicTrackItem {
+                video_id: "song-id".to_owned(),
+                title: "Midnight".to_owned(),
+                duration: Some("3:45".to_owned()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        assert_eq!(page.title, "After Dark");
+        assert_eq!(page.artist, "Neon Sage");
+        assert_eq!(page.year.as_deref(), Some("2026"));
+        assert_eq!(page.tracks[0].artist, "Neon Sage");
+        assert_eq!(page.tracks[0].album.as_deref(), Some("After Dark"));
+    }
 
     #[test]
     fn turns_playable_listen_again_card_into_track() {

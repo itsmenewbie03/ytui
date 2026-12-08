@@ -3,8 +3,9 @@ mod mpris;
 mod ui;
 
 use self::model::{
-    Focus, HomeEntry, HomeShelf, Notification, PlaybackState, PlaybackStatus, PlaybackTrack,
-    QueueShift, Screen, SearchItem, home_shelves, search_items,
+    AlbumPage, ArtistEntry, ArtistPage, Focus, HomeEntry, HomeShelf, Notification, PlaybackState,
+    PlaybackStatus, PlaybackTrack, QueueShift, Screen, SearchItem, album_page, artist_page,
+    home_shelves, search_items,
 };
 use self::mpris::{MprisCommand, MprisService, MprisSnapshot};
 use crate::config::{Config, Credentials, MiniPlayerLayout, SponsorBlockCategory};
@@ -76,6 +77,8 @@ type PlayRequestResult = innertube_rs::error::Result<AudioStreamInfo>;
 type UpNextRequestResult = innertube_rs::error::Result<UpNextQueue>;
 type PlaylistRequestResult = innertube_rs::error::Result<PlaylistPlayback>;
 type SearchRequestResult = innertube_rs::error::Result<YTMusicSearchResults>;
+type ArtistRequestResult = innertube_rs::error::Result<innertube_rs::MusicArtistPage>;
+type AlbumRequestResult = innertube_rs::error::Result<innertube_rs::MusicAlbumView>;
 type InitRequestResult = innertube_rs::error::Result<(YTMusic, Option<AccountIdentity>)>;
 type AuthRequestResult = innertube_rs::error::Result<(YTMusic, AccountIdentity, Credentials)>;
 type SponsorBlockRequestResult = (String, Vec<String>, Result<Vec<Segment>, String>);
@@ -238,6 +241,15 @@ struct App {
     search_complete: bool,
     search_error: Option<String>,
     search_receiver: Option<Receiver<SearchRequestResult>>,
+    artist_receiver: Option<Receiver<ArtistRequestResult>>,
+    artist_page: Option<ArtistPage>,
+    artist_error: Option<String>,
+    artist_shelf: usize,
+    artist_state: ListState,
+    album_receiver: Option<Receiver<AlbumRequestResult>>,
+    album_page: Option<AlbumPage>,
+    album_error: Option<String>,
+    album_state: ListState,
     settings_state: ListState,
     settings_row: usize,
     settings_page: SettingsPage,
@@ -378,6 +390,15 @@ impl App {
             search_complete: false,
             search_error: None,
             search_receiver: None,
+            artist_receiver: None,
+            artist_page: None,
+            artist_error: None,
+            artist_shelf: 0,
+            artist_state: ListState::default(),
+            album_receiver: None,
+            album_page: None,
+            album_error: None,
+            album_state: ListState::default(),
             settings_state,
             settings_row: 0,
             settings_page: SettingsPage::Overview,
@@ -431,6 +452,8 @@ impl App {
             self.poll_authentication();
             self.poll_home();
             self.poll_search();
+            self.poll_artist();
+            self.poll_album();
             self.poll_play_request();
             self.poll_lyrics();
             self.poll_sponsorblock();
@@ -598,11 +621,25 @@ impl App {
                 } else if key.code == KeyCode::Char('/') {
                     self.nav.select(Some(1));
                     self.focus = Focus::Content;
+                    self.close_album_page();
+                    self.close_artist_page();
                     self.search_editing = true;
                 } else if self.focus == Focus::Content {
                     match key.code {
                         KeyCode::Char('q') => self.quit_confirmation = true,
+                        KeyCode::Esc if self.album_view_open() => self.close_album_page(),
+                        KeyCode::Esc if self.artist_view_open() => self.close_artist_page(),
                         KeyCode::Esc => self.focus = Focus::Nav,
+                        KeyCode::Left | KeyCode::Char('h')
+                            if self.artist_page.is_some() && !self.album_view_open() =>
+                        {
+                            self.previous_artist_shelf();
+                        }
+                        KeyCode::Right | KeyCode::Char('l')
+                            if self.artist_page.is_some() && !self.album_view_open() =>
+                        {
+                            self.next_artist_shelf();
+                        }
                         KeyCode::Left | KeyCode::Char('h') if self.is_home_list() => {
                             self.previous_home_shelf();
                         }
@@ -711,19 +748,51 @@ impl App {
                             self.next_home();
                         }
                         KeyCode::Up | KeyCode::Char('k') if self.is_search_list() => {
-                            self.previous_search();
+                            if self.album_view_open() {
+                                if self.album_page.is_some() {
+                                    self.previous_album_track();
+                                }
+                            } else if self.artist_page.is_some() {
+                                self.previous_artist_item();
+                            } else if !self.artist_view_open() {
+                                self.previous_search();
+                            }
                         }
                         KeyCode::Up | KeyCode::Char('k') if self.is_settings() => {
                             self.settings_row = self.settings_row.saturating_sub(1);
                         }
                         KeyCode::Down | KeyCode::Char('j') if self.is_search_list() => {
-                            self.next_search();
+                            if self.album_view_open() {
+                                if self.album_page.is_some() {
+                                    self.next_album_track();
+                                }
+                            } else if self.artist_page.is_some() {
+                                self.next_artist_item();
+                            } else if !self.artist_view_open() {
+                                self.next_search();
+                            }
                         }
                         KeyCode::Down | KeyCode::Char('j') if self.is_settings() => {
                             self.settings_row = (self.settings_row + 1).min(SETTINGS_ROW_MAX);
                         }
                         KeyCode::Enter if self.is_home_list() => self.select_home_item(),
-                        KeyCode::Enter if self.is_search_list() => self.select_search_item(),
+                        KeyCode::Enter if self.is_search_list() && self.album_page.is_some() => {
+                            self.select_album_track();
+                        }
+                        KeyCode::Enter
+                            if self.is_search_list()
+                                && self.artist_page.is_some()
+                                && !self.album_view_open() =>
+                        {
+                            self.select_artist_item();
+                        }
+                        KeyCode::Enter
+                            if self.is_search_list()
+                                && !self.artist_view_open()
+                                && !self.album_view_open() =>
+                        {
+                            self.select_search_item();
+                        }
                         KeyCode::Enter
                             if self.is_settings() && self.settings_row == SETTINGS_ACCOUNT_ROW =>
                         {
@@ -829,6 +898,8 @@ impl App {
         self.search_complete = false;
         self.search_error = None;
         self.search_receiver = Some(receiver);
+        self.close_album_page();
+        self.close_artist_page();
     }
 
     fn poll_search(&mut self) {
@@ -857,6 +928,65 @@ impl App {
                 self.search_complete = true;
                 self.search_error = Some("The search task stopped unexpectedly.".to_owned());
                 self.search_receiver = None;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
+    fn poll_artist(&mut self) {
+        let Some(receiver) = &self.artist_receiver else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(page)) => {
+                let page = artist_page(page);
+                self.artist_shelf = 0;
+                self.artist_state.select(
+                    page.shelves
+                        .first()
+                        .is_some_and(|shelf| !shelf.items.is_empty())
+                        .then_some(0),
+                );
+                self.artist_page = Some(page);
+                self.artist_error = None;
+                self.artist_receiver = None;
+            }
+            Ok(Err(error)) => {
+                self.artist_page = None;
+                self.artist_error = Some(format!("Could not load artist: {error}"));
+                self.artist_receiver = None;
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.artist_page = None;
+                self.artist_error = Some("The artist task stopped unexpectedly.".to_owned());
+                self.artist_receiver = None;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+    }
+
+    fn poll_album(&mut self) {
+        let Some(receiver) = &self.album_receiver else {
+            return;
+        };
+        match receiver.try_recv() {
+            Ok(Ok(page)) => {
+                let page = album_page(page);
+                self.album_state
+                    .select((!page.tracks.is_empty()).then_some(0));
+                self.album_page = Some(page);
+                self.album_error = None;
+                self.album_receiver = None;
+            }
+            Ok(Err(error)) => {
+                self.album_page = None;
+                self.album_error = Some(format!("Could not load album: {error}"));
+                self.album_receiver = None;
+            }
+            Err(TryRecvError::Disconnected) => {
+                self.album_page = None;
+                self.album_error = Some("The album task stopped unexpectedly.".to_owned());
+                self.album_receiver = None;
             }
             Err(TryRecvError::Empty) => {}
         }
@@ -1938,6 +2068,11 @@ impl App {
         } = entry
         {
             self.request_playlist(browse_id.clone(), title.clone());
+        } else if let HomeEntry::Album {
+            browse_id, title, ..
+        } = entry
+        {
+            self.request_album(browse_id.clone(), title.clone());
         } else {
             self.notification = Some(Notification::info("Browse", entry.browse_message()));
         }
@@ -1968,11 +2103,197 @@ impl App {
         {
             let title = self.search_items[index].title.clone();
             self.request_playlist(browse_id, title);
+        } else if self.search_items[index].kind == "Artist"
+            && let Some(browse_id) = self.search_items[index].browse_id.clone()
+        {
+            self.request_artist(browse_id);
+        } else if self.search_items[index].kind == "Album"
+            && let Some(browse_id) = self.search_items[index].browse_id.clone()
+        {
+            let title = self.search_items[index].title.clone();
+            self.request_album(browse_id, title);
         } else {
             self.notification = Some(Notification::warning(
                 "Not playable",
                 "Select a song or video result.",
             ));
+        }
+    }
+
+    fn request_artist(&mut self, browse_id: String) {
+        let Some(ytmusic) = self.ytmusic.clone() else {
+            self.notification = Some(Notification::warning(
+                "Not ready",
+                "YouTube Music is still initializing.",
+            ));
+            return;
+        };
+        let (sender, receiver) = mpsc::channel();
+        self.runtime().spawn(async move {
+            let _ = sender.send(ytmusic.get_artist(&browse_id).await);
+        });
+        self.close_album_page();
+        self.artist_page = None;
+        self.artist_error = None;
+        self.artist_receiver = Some(receiver);
+        self.artist_state.select(None);
+    }
+
+    fn close_artist_page(&mut self) {
+        self.artist_receiver = None;
+        self.artist_page = None;
+        self.artist_error = None;
+        self.artist_shelf = 0;
+        self.artist_state.select(None);
+    }
+
+    fn artist_view_open(&self) -> bool {
+        self.artist_receiver.is_some() || self.artist_page.is_some() || self.artist_error.is_some()
+    }
+
+    fn request_album(&mut self, browse_id: String, title: String) {
+        let Some(ytmusic) = self.ytmusic.clone() else {
+            self.notification = Some(Notification::warning(
+                "Not ready",
+                "YouTube Music is still initializing.",
+            ));
+            return;
+        };
+        let opened_from_artist = self.nav.selected() == Some(1) && self.artist_page.is_some();
+        if !opened_from_artist {
+            self.close_artist_page();
+        }
+        let (sender, receiver) = mpsc::channel();
+        self.runtime().spawn(async move {
+            let _ = sender.send(ytmusic.get_album(&browse_id).await);
+        });
+        self.nav.select(Some(1));
+        self.focus = Focus::Content;
+        self.album_page = None;
+        self.album_error = None;
+        self.album_receiver = Some(receiver);
+        self.album_state.select(None);
+        self.notification = Some(Notification::info("Album", format!("Loading {title}")));
+    }
+
+    fn close_album_page(&mut self) {
+        self.album_receiver = None;
+        self.album_page = None;
+        self.album_error = None;
+        self.album_state.select(None);
+    }
+
+    fn album_view_open(&self) -> bool {
+        self.album_receiver.is_some() || self.album_page.is_some() || self.album_error.is_some()
+    }
+
+    fn previous_album_track(&mut self) {
+        let selected = self.album_state.selected().unwrap_or_default();
+        self.album_state.select(Some(selected.saturating_sub(1)));
+    }
+
+    fn next_album_track(&mut self) {
+        let Some(count) = self.album_page.as_ref().map(|page| page.tracks.len()) else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        let selected = self.album_state.selected().unwrap_or_default();
+        self.album_state.select(Some((selected + 1).min(count - 1)));
+    }
+
+    fn select_album_track(&mut self) {
+        let Some(index) = self.album_state.selected() else {
+            return;
+        };
+        let Some(page) = &self.album_page else {
+            return;
+        };
+        let tracks = page.tracks.clone();
+        let title = page.title.clone();
+        let Some(track) = tracks.get(index).cloned() else {
+            return;
+        };
+        let last_video_id = tracks
+            .last()
+            .map(|track| track.video_id.clone())
+            .unwrap_or_else(|| track.video_id.clone());
+        self.playback.queue = tracks;
+        self.playback.queue_index = Some(index);
+        self.up_next_state.select(Some(index));
+        self.request_play(track, false, None, false);
+        self.request_up_next(last_video_id, None, UpNextLoadMode::Append);
+        self.notification = Some(Notification::info("Album", format!("Playing {title}")));
+        self.maybe_soundproof_skip();
+    }
+
+    fn previous_artist_shelf(&mut self) {
+        self.artist_shelf = self.artist_shelf.saturating_sub(1);
+        self.reset_artist_selection();
+    }
+
+    fn next_artist_shelf(&mut self) {
+        let Some(page) = &self.artist_page else {
+            return;
+        };
+        self.artist_shelf = (self.artist_shelf + 1).min(page.shelves.len().saturating_sub(1));
+        self.reset_artist_selection();
+    }
+
+    fn reset_artist_selection(&mut self) {
+        let has_items = self
+            .artist_page
+            .as_ref()
+            .and_then(|page| page.shelves.get(self.artist_shelf))
+            .is_some_and(|shelf| !shelf.items.is_empty());
+        self.artist_state.select(has_items.then_some(0));
+    }
+
+    fn previous_artist_item(&mut self) {
+        let selected = self.artist_state.selected().unwrap_or_default();
+        self.artist_state.select(Some(selected.saturating_sub(1)));
+    }
+
+    fn next_artist_item(&mut self) {
+        let Some(count) = self
+            .artist_page
+            .as_ref()
+            .and_then(|page| page.shelves.get(self.artist_shelf))
+            .map(|shelf| shelf.items.len())
+        else {
+            return;
+        };
+        if count == 0 {
+            return;
+        }
+        let selected = self.artist_state.selected().unwrap_or_default();
+        self.artist_state
+            .select(Some((selected + 1).min(count - 1)));
+    }
+
+    fn select_artist_item(&mut self) {
+        let Some(index) = self.artist_state.selected() else {
+            return;
+        };
+        let Some(entry) = self
+            .artist_page
+            .as_ref()
+            .and_then(|page| page.shelves.get(self.artist_shelf))
+            .and_then(|shelf| shelf.items.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        match entry {
+            ArtistEntry::Track { track, .. } => self.request_play(track, true, None, false),
+            ArtistEntry::Playlist {
+                browse_id, title, ..
+            } => self.request_playlist(browse_id, title),
+            ArtistEntry::Artist { browse_id, .. } => self.request_artist(browse_id),
+            ArtistEntry::Album {
+                browse_id, title, ..
+            } => self.request_album(browse_id, title),
         }
     }
 

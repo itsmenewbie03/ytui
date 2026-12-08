@@ -16,9 +16,14 @@ crossterm = "0.29.0"
 ratatui = "0.30.2"
 mpris-server = { version = "0.10", features = ["tokio"] }
 zbus = { version = "5.14", features = ["tokio"] }
-reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "blocking"] }
 cpal = { version = "0.18.2", features = ["pipewire"] }
 ringbuf = "0.5.2"
 rustfft = "6"
 roxmltree = "0.21"
 unicode-segmentation = "1"
+stratum-dsp = "2.2"
+hound = "3"
+libc = "0.2"
+ort = "2.0.0-rc.15"
+sha2 = "0.10"

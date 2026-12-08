@@ -22,6 +22,7 @@ Like this project? **Leave a star**! ⭐⭐⭐⭐⭐
 - Navigate with Vim-style keys or arrow keys
 - Copy playback diagnostics with an available system clipboard tool
 - Automatically skip selected community-reported segments with SponsorBlock
+- Blend queued tracks with beat-matched Automix transitions (BPM and beat-grid analysis, tempo glide, EQ bass swap)
 - Follow syllable-synced, line-synced, or plain lyrics in the full player
 
 The full player includes tabs for lyrics, the queue, comments, and related tracks. Lyrics and the queue are ready today; comments and related tracks are friendly placeholders for what comes next.
@@ -122,6 +123,14 @@ When signed in, open **Settings**, move to **Playback**, and toggle **Sync watch
 
 Open **Settings**, select **SponsorBlock** under **Playback**, and enable the segment categories you want ytui to skip automatically. Every category is off by default. When at least one category is enabled, playback sends the current YouTube video ID to the public [SponsorBlock](https://sponsor.ajay.app/) service; YouTube account cookies are never included.
 
+### 🎚️ Optional Beat-Matched Transitions
+
+Automix can blend the current track into the next one instead of cutting at the track boundary. Open **Settings**, move to **Playback**, enable **Automix (beat-matched transitions)**, then use `h` / `l` / `Enter` to choose a 4, 8, 16, or 32 bar blend and toggle the bass swap.
+
+When enabled, ytui prepares the next queued track on a second `mpv` deck, analyses tempo, beat grids, arrangement energy, bass energy, and vocal activity, then caches the result under `~/.cache/ytui/mix/`. Beat-matched transitions start on an outgoing phrase boundary, align the incoming drop inside the overlap, time the bass handoff from the tracks' low-frequency structure, and glide the incoming deck back to its native tempo afterward. Tempo matching stays within a ±8% deck-speed range; pairs outside that range remain at native speed and use a filtered DJ handoff instead. If a trustworthy beat grid is unavailable, ytui uses a plain equal-power crossfade. Analysis is local; nothing is uploaded.
+
+Automix also avoids stacking two lead vocals. Analysis estimates a vocal-presence curve for each track with the [Open-Unmix](https://github.com/sigsep/open-unmix-pytorch) UMX-HQ int8 ONNX model (the export distributed with BitChord), and when both tracks are predicted to be singing through the overlap, the outgoing track is low-passed while the incoming track is high-passed through the clash. If the model is unavailable (for example, offline on first use), Automix simply blends without vocal filtering. The model is downloaded once to `~/.cache/ytui/models/` (about 9 MB); toggle **Separate overlapping vocals** in **Settings → Playback** to disable it.
+
 ### 🎤 Lyrics
 
 When a track starts, ytui searches [BiniLyrics](https://lyrics-api.binimum.org/), [Lyrics+](https://lyricsplus.prjktla.my.id), [Unison](https://unison.boidu.dev/), [SimpMusic](https://lyrics.simpmusic.org/), [LRCLIB](https://lrclib.net/), and [Luna](https://music.douyin.com/) using its title, artist, and any available album and duration metadata; Unison is also queried by the current YouTube video ID for exact matches, and SimpMusic is queried only by that video ID.
@@ -148,7 +157,7 @@ Playlists can be opened from a **Home** shelf or a **Search** result. Mix cards 
 | `P` | Open or close the full player |
 | `q` | Quit |
 
-In Settings, use `j` / `k` to select an option, `h` / `l` to change it, `Enter` to open the selected option, `c` to paste a raw cookie header, and `d` to remove a saved account cookie. In the **Playback** section, `h` / `l` / `Enter` toggle watch history sync and the compact mini-player layout. Inside SponsorBlock settings, use `j` / `k` to select a category and `Space` / `Enter` to toggle it. The standard mini player also collapses automatically when the terminal becomes narrow.
+In Settings, use `j` / `k` to select an option, `h` / `l` to change it, `Enter` to open the selected option, `c` to paste a raw cookie header, and `d` to remove a saved account cookie. In the **Playback** section, `h` / `l` / `Enter` toggle watch history sync, the compact mini-player layout, and the Automix transition options. Inside SponsorBlock settings, use `j` / `k` to select a category and `Space` / `Enter` to toggle it. The standard mini player also collapses automatically when the terminal becomes narrow.
 
 ### 🎵 Playback
 

@@ -41,6 +41,41 @@ impl Default for SoundProofConfig {
     }
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct AutomixConfig {
+    pub enabled: bool,
+    pub blend_bars: u8,
+    pub fallback_seconds: u8,
+    pub bass_swap: bool,
+    pub tempo_ramp_seconds: u8,
+    pub vocal_separation: bool,
+}
+
+impl Default for AutomixConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            blend_bars: 8,
+            fallback_seconds: 12,
+            bass_swap: true,
+            tempo_ramp_seconds: 10,
+            vocal_separation: true,
+        }
+    }
+}
+
+impl AutomixConfig {
+    pub fn cycle_blend_bars(&mut self) {
+        self.blend_bars = match self.blend_bars {
+            0..=4 => 8,
+            5..=8 => 16,
+            9..=16 => 32,
+            _ => 4,
+        };
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SponsorBlockCategory {
     Sponsor,
@@ -164,6 +199,7 @@ pub struct Config {
     pub mini_player_layout: MiniPlayerLayout,
     pub sponsorblock: SponsorBlockConfig,
     pub soundproof: SoundProofConfig,
+    pub automix: AutomixConfig,
 }
 
 impl Default for Config {
@@ -174,6 +210,7 @@ impl Default for Config {
             mini_player_layout: MiniPlayerLayout::Standard,
             sponsorblock: SponsorBlockConfig::default(),
             soundproof: SoundProofConfig::default(),
+            automix: AutomixConfig::default(),
         }
     }
 }
@@ -435,6 +472,31 @@ mod tests {
         assert_eq!(config.mini_player_layout, MiniPlayerLayout::Standard);
         assert_eq!(config.sponsorblock, SponsorBlockConfig::default());
         assert_eq!(config.soundproof, SoundProofConfig::default());
+        assert_eq!(config.automix, AutomixConfig::default());
+    }
+
+    #[test]
+    fn partial_automix_settings_use_defaults() {
+        let config = toml::from_str::<Config>("[automix]\nenabled = true\nblend_bars = 16")
+            .expect("partial automix settings should parse");
+
+        assert!(config.automix.enabled);
+        assert_eq!(config.automix.blend_bars, 16);
+        assert!(config.automix.bass_swap);
+        assert!(config.automix.vocal_separation);
+        assert_eq!(config.automix.fallback_seconds, 12);
+        assert_eq!(config.automix.tempo_ramp_seconds, 10);
+    }
+
+    #[test]
+    fn blend_bars_cycle_visits_the_ui_options() {
+        let mut automix = AutomixConfig::default();
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            automix.cycle_blend_bars();
+            seen.push(automix.blend_bars);
+        }
+        assert_eq!(seen, [16, 32, 4, 8]);
     }
 
     #[test]

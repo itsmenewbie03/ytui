@@ -1,4 +1,3 @@
-use crate::spectrum::{SPECTRUM_BANDS, SpectrumCapture};
 use serde_json::{Value, json};
 use std::{
     fs,
@@ -6,10 +5,17 @@ use std::{
     os::unix::net::UnixStream,
     path::PathBuf,
     process::{Child, ChildStderr, Command, Stdio},
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+    },
     thread,
     time::Duration,
 };
+
+use std::os::unix::process::CommandExt;
+
+static NEXT_SOCKET_ID: AtomicU64 = AtomicU64::new(0);
 
 pub enum PlayerEvent {
     FileLoaded,
@@ -22,13 +28,20 @@ pub enum PlayerEvent {
     Error(String),
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct StartOptions {
+    pub start_seconds: Option<f64>,
+    pub paused: bool,
+    pub volume: Option<f64>,
+    pub speed: Option<f64>,
+    pub audio_filter: Option<String>,
+}
+
 pub struct MpvPlayer {
     child: Child,
     command_stream: UnixStream,
     events: Receiver<PlayerEvent>,
     socket_path: PathBuf,
-    _spectrum: Option<SpectrumCapture>,
-    spectrum_events: Option<Receiver<[f32; SPECTRUM_BANDS]>>,
 }
 
 pub fn copy_to_clipboard(text: &str) -> io::Result<()> {
@@ -70,21 +83,54 @@ pub fn copy_to_clipboard(text: &str) -> io::Result<()> {
 
 impl MpvPlayer {
     pub fn start(url: &str) -> io::Result<Self> {
+        Self::start_with(url, StartOptions::default())
+    }
+
+    pub fn start_with(url: &str, options: StartOptions) -> io::Result<Self> {
+        let id = NEXT_SOCKET_ID.fetch_add(1, Ordering::Relaxed);
         let socket_path =
-            std::env::temp_dir().join(format!("ytui-mpv-{}.sock", std::process::id()));
+            std::env::temp_dir().join(format!("ytui-mpv-{}-{id}.sock", std::process::id()));
         let _ = fs::remove_file(&socket_path);
 
-        let mut child = Command::new("mpv")
+        let mut command = Command::new("mpv");
+        command
             .arg("--idle=yes")
             .arg("--no-video")
             .arg("--input-terminal=no")
             .arg("--msg-level=all=warn")
-            .arg(format!("--input-ipc-server={}", socket_path.display()))
+            .arg("--audio-pitch-correction=yes")
+            .arg(format!("--input-ipc-server={}", socket_path.display()));
+        if let Some(start_seconds) = options.start_seconds {
+            command.arg(format!("--start={}", start_seconds.max(0.0)));
+        }
+        if options.paused {
+            command.arg("--pause=yes");
+        }
+        if let Some(volume) = options.volume {
+            command.arg(format!("--volume={}", volume.clamp(0.0, 100.0)));
+        }
+        if let Some(speed) = options.speed {
+            command.arg(format!("--speed={}", speed.clamp(0.5, 2.0)));
+        }
+        if let Some(filter) = &options.audio_filter {
+            command.arg(format!("--af={filter}"));
+        }
+        command
             .arg(url)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        // Tie mpv's lifetime to ytui so audio never outlives the process, even if
+        // the destructors never run (SIGTERM, closed terminal, panic abort).
+        unsafe {
+            command.pre_exec(|| {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = command.spawn()?;
 
         let command_stream = match connect(&mut child, &socket_path) {
             Ok(stream) => stream,
@@ -101,15 +147,6 @@ impl MpvPlayer {
             }
         };
         let (event_sender, events) = mpsc::channel();
-        let (spectrum, spectrum_events) = match SpectrumCapture::start() {
-            Ok((capture, events)) => (Some(capture), Some(events)),
-            Err(error) => {
-                let _ = event_sender.send(PlayerEvent::Diagnostic(format!(
-                    "audio visualizer unavailable: {error}"
-                )));
-                (None, None)
-            }
-        };
         let stderr = child.stderr.take();
         let stderr_sender = event_sender.clone();
         thread::spawn(move || read_events(reader_stream, event_sender));
@@ -122,8 +159,6 @@ impl MpvPlayer {
             command_stream,
             events,
             socket_path,
-            _spectrum: spectrum,
-            spectrum_events,
         };
         player.command(json!(["observe_property", 1, "time-pos"]))?;
         player.command(json!(["observe_property", 2, "duration"]))?;
@@ -135,6 +170,18 @@ impl MpvPlayer {
 
     pub fn set_paused(&mut self, paused: bool) -> io::Result<()> {
         self.command(json!(["set_property", "pause", paused]))
+    }
+
+    pub fn set_volume(&mut self, volume: f64) -> io::Result<()> {
+        self.command(json!(["set_property", "volume", volume.clamp(0.0, 100.0)]))
+    }
+
+    pub fn set_speed(&mut self, speed: f64) -> io::Result<()> {
+        self.command(json!(["set_property", "speed", speed.clamp(0.5, 2.0)]))
+    }
+
+    pub fn set_audio_filter(&mut self, filter: Option<&str>) -> io::Result<()> {
+        self.command(json!(["set_property", "af", filter.unwrap_or("")]))
     }
 
     pub fn seek(&mut self, seconds: f64) -> io::Result<()> {
@@ -149,13 +196,6 @@ impl MpvPlayer {
 
     pub fn try_recv(&self) -> Result<PlayerEvent, TryRecvError> {
         self.events.try_recv()
-    }
-
-    pub fn try_recv_spectrum(&self) -> Result<[f32; SPECTRUM_BANDS], TryRecvError> {
-        self.spectrum_events
-            .as_ref()
-            .ok_or(TryRecvError::Disconnected)?
-            .try_recv()
     }
 
     fn command(&mut self, command: Value) -> io::Result<()> {

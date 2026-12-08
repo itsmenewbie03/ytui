@@ -1035,6 +1035,7 @@ impl App {
                 self.player = None;
                 self.playback.stream_url = Some(stream.url.clone());
                 self.playback.watch_tracking = stream.tracking.clone();
+                self.playback.watch_atr_sent = false;
                 if let Some(track) = &mut self.playback.track {
                     track.views = stream.views;
                     track.likes = stream.likes;
@@ -2014,6 +2015,7 @@ impl App {
         self.pause_on_load = start_paused;
         self.pending_pause = None;
         self.playback.watch_tracking = None;
+        self.playback.watch_atr_sent = false;
         self.last_watch_report = None;
         self.soundproof_assessed_track = None;
         let video_id = track.video_id.clone();
@@ -2195,6 +2197,7 @@ impl App {
         self.send_final_watch_report();
         self.cancel_mix();
         self.playback.watch_tracking = None;
+        self.playback.watch_atr_sent = false;
         self.play_receiver = None;
         self.pause_on_load = false;
         self.pending_pause = None;
@@ -2864,6 +2867,7 @@ impl App {
         self.playback.track = Some(next_track.clone());
         self.playback.stream_url = Some(prepared.stream.url.clone());
         self.playback.watch_tracking = prepared.stream.tracking.clone();
+        self.playback.watch_atr_sent = false;
         self.playback.position = incoming_position.max(plan.incoming_cue);
         self.playback.duration = if prepared.analysis.duration > 1.0 {
             prepared.analysis.duration
@@ -3277,6 +3281,16 @@ impl App {
         };
         if !matches!(self.playback.status, PlaybackStatus::Playing) {
             return;
+        }
+        if !self.playback.watch_atr_sent
+            && self.playback.position >= tracking.atr_after_seconds
+            && let Some(ytmusic) = self.ytmusic.clone()
+        {
+            self.playback.watch_atr_sent = true;
+            let atr_tracking = tracking.clone();
+            self.runtime().spawn(async move {
+                let _ = ytmusic.report_playback_atr(&atr_tracking).await;
+            });
         }
         if self
             .last_watch_report

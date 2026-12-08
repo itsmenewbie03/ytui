@@ -159,6 +159,7 @@ pub(super) struct PlaybackState {
     pub(super) stream_url: Option<String>,
     pub(super) stream_copied: bool,
     pub(super) watch_tracking: Option<WatchTracking>,
+    pub(super) watch_atr_sent: bool,
     pub(super) spectrum: [f32; SPECTRUM_BANDS],
 }
 

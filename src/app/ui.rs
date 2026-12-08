@@ -1596,6 +1596,9 @@ impl App {
                 count_area,
             );
             let selected = self.search_state.selected();
+            let soundproof_enabled = self.config.soundproof.enabled;
+            let soundproof_policy = self.soundproof_policy();
+            let soundproof_directory = self.soundproof_state.directory.as_ref();
             let items = self.search_items.iter().enumerate().map(|(index, item)| {
                 let is_selected = selected == Some(index);
                 let title_style = if is_selected && results_focused {
@@ -1612,8 +1615,22 @@ impl App {
                 } else {
                     Style::default().fg(Color::DarkGray)
                 };
+                let is_slop = soundproof_enabled
+                    && item.soundproof_credit().is_some_and(|credit| {
+                        soundproof_policy
+                            .assess_credit(soundproof_directory, Some(credit))
+                            .status
+                            == ArtistStatus::Ai
+                    });
+                let mut title_line = vec![Span::styled(item.title.clone(), title_style)];
+                if is_slop {
+                    title_line.push(Span::styled(
+                        "  [ AI Slop ]",
+                        Style::default().fg(Color::Red),
+                    ));
+                }
                 ListItem::new(vec![
-                    Line::styled(item.title.clone(), title_style),
+                    Line::from(title_line),
                     Line::styled(format!("{} - {}", item.kind, item.detail), detail_style),
                 ])
             });

@@ -119,6 +119,19 @@ pub(super) struct SearchItem {
     pub(super) art_url: Option<String>,
 }
 
+impl SearchItem {
+    /// Artist credit string used for SoundProof lookup, when one is meaningful.
+    pub(super) fn soundproof_credit(&self) -> Option<&str> {
+        match self.kind {
+            "Song" | "Video" | "Album" => {
+                Some(self.detail.as_str()).filter(|credit| !credit.is_empty())
+            }
+            "Artist" => Some(self.title.as_str()).filter(|credit| !credit.is_empty()),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct PlaybackTrack {
     pub(super) video_id: String,

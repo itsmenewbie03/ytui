@@ -19,6 +19,28 @@ pub enum MiniPlayerLayout {
     Compact,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct SoundProofConfig {
+    pub enabled: bool,
+    pub auto_skip: bool,
+    pub min_ai_percent: u8,
+    pub min_votes: u32,
+    pub show_toast_on_skip: bool,
+}
+
+impl Default for SoundProofConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            auto_skip: false,
+            min_ai_percent: 50,
+            min_votes: 1,
+            show_toast_on_skip: true,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SponsorBlockCategory {
     Sponsor,
@@ -141,6 +163,7 @@ pub struct Config {
     pub watch_history: bool,
     pub mini_player_layout: MiniPlayerLayout,
     pub sponsorblock: SponsorBlockConfig,
+    pub soundproof: SoundProofConfig,
 }
 
 impl Default for Config {
@@ -150,6 +173,7 @@ impl Default for Config {
             watch_history: false,
             mini_player_layout: MiniPlayerLayout::Standard,
             sponsorblock: SponsorBlockConfig::default(),
+            soundproof: SoundProofConfig::default(),
         }
     }
 }
@@ -410,6 +434,17 @@ mod tests {
         assert!(!config.watch_history, "watch history should be opt-in");
         assert_eq!(config.mini_player_layout, MiniPlayerLayout::Standard);
         assert_eq!(config.sponsorblock, SponsorBlockConfig::default());
+        assert_eq!(config.soundproof, SoundProofConfig::default());
+    }
+
+    #[test]
+    fn partial_soundproof_settings_use_defaults() {
+        let config = toml::from_str::<Config>("[soundproof]\nenabled = true")
+            .expect("partial soundproof settings should parse");
+        assert!(config.soundproof.enabled);
+        assert!(!config.soundproof.auto_skip);
+        assert_eq!(config.soundproof.min_ai_percent, 50);
+        assert_eq!(config.soundproof.min_votes, 1);
     }
 
     #[test]

@@ -4,6 +4,7 @@ use super::{
 use crate::app::model::{Focus, NotificationMode, PlaybackStatus, Screen};
 use crate::config::{MiniPlayerLayout, SponsorBlockCategory};
 use crate::lyrics::{LyricLine, Lyrics, LyricsTiming};
+use crate::soundproof::{ArtistAssessment, ArtistStatus, LiveState, status_label};
 use ratatui::{
     Frame,
     layout::{Alignment, Constraint, Direction, Layout, Rect},
@@ -411,10 +412,12 @@ impl App {
         if playback_header_y >= inner.bottom() {
             return;
         }
-        let playback_focused = is_focused && matches!(self.settings_row, 2..=4);
+        let playback_focused = is_focused && matches!(self.settings_row, 2..=6);
         let sponsorblock_focused = is_focused && self.settings_row == 2;
         let watch_history_focused = is_focused && self.settings_row == 3;
         let mini_player_focused = is_focused && self.settings_row == 4;
+        let soundproof_enabled_focused = is_focused && self.settings_row == 5;
+        let soundproof_skip_focused = is_focused && self.settings_row == 6;
         let playback_header = "PLAYBACK ";
         let playback_rule =
             "─".repeat(usize::from(inner.width).saturating_sub(playback_header.chars().count()));
@@ -544,6 +547,81 @@ impl App {
             "Always use the dense layout. [←] [→] [Enter] toggle",
             Style::default().fg(Color::DarkGray),
         ));
+
+        let sp_status = if self.config.soundproof.enabled {
+            if self.soundproof_state.loading && self.soundproof_state.directory.is_none() {
+                "Enabled · loading database".to_owned()
+            } else if let Some(error) = &self.soundproof_state.last_error {
+                if self.soundproof_state.directory.is_some() {
+                    "Enabled · using cached database".to_owned()
+                } else {
+                    format!("Enabled · {}", trim_with_ellipsis(error, 40))
+                }
+            } else if self.soundproof_state.directory.is_some() {
+                "Enabled · dump database ready".to_owned()
+            } else {
+                "Enabled".to_owned()
+            }
+        } else {
+            "Off · checks current artist against SoundProof dump".to_owned()
+        };
+        playback_lines.push(Line::from(vec![
+            Span::styled(
+                if self.config.soundproof.enabled {
+                    "● "
+                } else {
+                    "○ "
+                },
+                Style::default().fg(if soundproof_enabled_focused {
+                    accent
+                } else {
+                    Color::DarkGray
+                }),
+            ),
+            Span::styled(
+                "SoundProof (AI artist detection)",
+                Style::default()
+                    .fg(if soundproof_enabled_focused {
+                        Color::White
+                    } else {
+                        Color::Gray
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        playback_lines.push(Line::styled(
+            format!("{sp_status}. [←] [→] [Enter] toggle"),
+            Style::default().fg(Color::DarkGray),
+        ));
+
+        playback_lines.push(Line::from(vec![
+            Span::styled(
+                if self.config.soundproof.auto_skip {
+                    "● "
+                } else {
+                    "○ "
+                },
+                Style::default().fg(if soundproof_skip_focused {
+                    accent
+                } else {
+                    Color::DarkGray
+                }),
+            ),
+            Span::styled(
+                "Auto-skip flagged AI artists",
+                Style::default()
+                    .fg(if soundproof_skip_focused {
+                        Color::White
+                    } else {
+                        Color::Gray
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        playback_lines.push(Line::styled(
+            "Uses dump data only (daily freshness). [←] [→] [Enter] toggle",
+            Style::default().fg(Color::DarkGray),
+        ));
         frame.render_widget(
             Paragraph::new(playback_lines).wrap(Wrap { trim: true }),
             playback_inner,
@@ -558,10 +636,21 @@ impl App {
         is_focused: bool,
     ) {
         let enabled_categories = self.config.sponsorblock.enabled_count();
+        let sp_status = if self.config.soundproof.enabled {
+            if self.soundproof_state.directory.is_some() {
+                "dump ready"
+            } else if self.soundproof_state.loading {
+                "loading dump"
+            } else {
+                "enabled"
+            }
+        } else {
+            "off"
+        };
         let rows = [
             (
-                "›",
-                "SponsorBlock",
+                "›".to_owned(),
+                "SponsorBlock".to_owned(),
                 if enabled_categories == 0 {
                     "Off · [Enter] configure".to_owned()
                 } else {
@@ -573,8 +662,9 @@ impl App {
                     "●"
                 } else {
                     "○"
-                },
-                "Sync watch history",
+                }
+                .to_owned(),
+                "Sync watch history".to_owned(),
                 "Report plays to YouTube Music. [←] [→] [Enter] toggle".to_owned(),
             ),
             (
@@ -582,9 +672,30 @@ impl App {
                     "●"
                 } else {
                     "○"
-                },
-                "Compact mini player",
+                }
+                .to_owned(),
+                "Compact mini player".to_owned(),
                 "Always use the dense layout. [←] [→] [Enter] toggle".to_owned(),
+            ),
+            (
+                if self.config.soundproof.enabled {
+                    "●"
+                } else {
+                    "○"
+                }
+                .to_owned(),
+                "SoundProof".to_owned(),
+                format!("AI artist detection ({sp_status}). [←] [→] [Enter] toggle"),
+            ),
+            (
+                if self.config.soundproof.auto_skip {
+                    "●"
+                } else {
+                    "○"
+                }
+                .to_owned(),
+                "Auto-skip AI artists".to_owned(),
+                "Skip flagged artists using dump data. [←] [→] [Enter] toggle".to_owned(),
             ),
         ];
         let items = rows.into_iter().map(|(marker, label, detail)| {
@@ -711,24 +822,25 @@ impl App {
                         .alignment(Alignment::Center),
                     transport_row,
                 );
-                frame.render_widget(
-                    Paragraph::new(vec![
-                        Line::styled(
-                            track.title.clone(),
-                            strip_style.add_modifier(Modifier::BOLD),
+                let mut info_lines = vec![
+                    Line::styled(
+                        track.title.clone(),
+                        strip_style.add_modifier(Modifier::BOLD),
+                    ),
+                    Line::styled(track.artist.clone(), strip_style.fg(Color::DarkGray)),
+                    Line::styled(
+                        format!(
+                            "{} views  {} likes",
+                            format_count(track.views),
+                            format_count(track.likes)
                         ),
-                        Line::styled(track.artist.clone(), strip_style.fg(Color::DarkGray)),
-                        Line::styled(
-                            format!(
-                                "{} views  {} likes",
-                                format_count(track.views),
-                                format_count(track.likes)
-                            ),
-                            strip_style.fg(Color::DarkGray),
-                        ),
-                    ]),
-                    track_area,
-                );
+                        strip_style.fg(Color::DarkGray),
+                    ),
+                ];
+                if let Some(verdict) = self.soundproof_now_playing_label() {
+                    info_lines.push(Line::styled(verdict, strip_style.fg(Color::DarkGray)));
+                }
+                frame.render_widget(Paragraph::new(info_lines), track_area);
                 let progress_row = Rect::new(
                     time_area.x,
                     time_area.y + time_area.height / 2,
@@ -784,19 +896,23 @@ impl App {
                         .alignment(Alignment::Center),
                     transport_area,
                 );
-                frame.render_widget(
-                    Paragraph::new(Line::from(vec![
-                        Span::styled(
-                            track.title.clone(),
-                            strip_style.add_modifier(Modifier::BOLD),
-                        ),
-                        Span::styled(
-                            format!("  ·  {}", track.artist),
-                            strip_style.fg(Color::DarkGray),
-                        ),
-                    ])),
-                    track_area,
-                );
+                let mut spans = vec![
+                    Span::styled(
+                        track.title.clone(),
+                        strip_style.add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("  ·  {}", track.artist),
+                        strip_style.fg(Color::DarkGray),
+                    ),
+                ];
+                if let Some(verdict) = self.soundproof_now_playing_label() {
+                    spans.push(Span::styled(
+                        format!("  ·  {verdict}"),
+                        strip_style.fg(Color::DarkGray),
+                    ));
+                }
+                frame.render_widget(Paragraph::new(Line::from(spans)), track_area);
                 let [gauge_area, timestamp_area] = Layout::default()
                     .direction(Direction::Horizontal)
                     .constraints([Constraint::Min(6), Constraint::Length(13)])
@@ -835,9 +951,12 @@ impl App {
                         .style(control_style),
                     control_area,
                 );
+                let mut title = track.title.clone();
+                if let Some(verdict) = self.soundproof_now_playing_short_label() {
+                    title = format!("{title} · {verdict}");
+                }
                 frame.render_widget(
-                    Paragraph::new(track.title.as_str())
-                        .style(strip_style.add_modifier(Modifier::BOLD)),
+                    Paragraph::new(title).style(strip_style.add_modifier(Modifier::BOLD)),
                     track_area,
                 );
                 frame.render_widget(
@@ -896,22 +1015,26 @@ impl App {
             ),
             _ => unreachable!(),
         }
+        let mut help_text = match (self.player_tab, self.up_next_move) {
+            (0, _) => {
+                " h/l or Tab: section  j/k: scroll  r: refresh lyrics  Space: pause  [/] seek  c: copy link  Esc/P: back  q: quit "
+            }
+            (1, true) => {
+                " MOVE MODE  j/k: move  v, Enter, or Esc: keep  h/l or Tab: section  q: quit "
+            }
+            (1, false) => {
+                " h/l or Tab: section  j/k: select  Enter: play  v: move  N: play next  c: copy link  Esc/P: back  q: quit "
+            }
+            _ => {
+                " h/l or Tab: section  Space: pause  [/] seek  c: copy link  n/p: track  Esc/P: back  q: quit "
+            }
+        }
+        .to_owned();
+        if self.config.soundproof.enabled {
+            help_text.push_str("  H/A: vote SoundProof  R: refresh votes ");
+        }
         frame.render_widget(
-            Paragraph::new(match (self.player_tab, self.up_next_move) {
-                (0, _) => {
-                    " h/l or Tab: section  j/k: scroll  r: refresh lyrics  Space: pause  [/] seek  c: copy link  Esc/P: back  q: quit "
-                }
-                (1, true) => {
-                    " MOVE MODE  j/k: move  v, Enter, or Esc: keep  h/l or Tab: section  q: quit "
-                }
-                (1, false) => {
-                    " h/l or Tab: section  j/k: select  Enter: play  v: move  N: play next  c: copy link  Esc/P: back  q: quit "
-                }
-                _ => {
-                    " h/l or Tab: section  Space: pause  [/] seek  c: copy link  n/p: track  Esc/P: back  q: quit "
-                }
-            })
-            .style(Style::default().fg(Color::DarkGray)),
+            Paragraph::new(help_text).style(Style::default().fg(Color::DarkGray)),
             help,
         );
     }
@@ -954,9 +1077,10 @@ impl App {
         let Some(track) = &self.playback.track else {
             return;
         };
-        let [title, artist, album_area, _spacer, details] = Layout::default()
+        let [title, artist, album_area, soundproof_area, _spacer, details] = Layout::default()
             .direction(Direction::Vertical)
             .constraints([
+                Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Length(1),
@@ -982,13 +1106,20 @@ impl App {
                 album_area,
             );
         }
+        if let Some(votes) = self.soundproof_vote_line() {
+            frame.render_widget(Paragraph::new(votes), soundproof_area);
+        }
+        let mut detail = format!(
+            "{} views   {} likes",
+            format_count(track.views),
+            format_count(track.likes)
+        );
+        if let Some(verdict) = self.soundproof_now_playing_label() {
+            detail.push_str("   ");
+            detail.push_str(&verdict);
+        }
         frame.render_widget(
-            Paragraph::new(format!(
-                "{} views   {} likes",
-                format_count(track.views),
-                format_count(track.likes)
-            ))
-            .style(Style::default().fg(Color::DarkGray)),
+            Paragraph::new(detail).style(Style::default().fg(Color::DarkGray)),
             details,
         );
     }
@@ -1090,11 +1221,14 @@ impl App {
             row(0),
         );
         if area.height >= 2 {
-            let metadata = distinct_album(track.artist.as_str(), track.album.as_deref())
+            let mut metadata = distinct_album(track.artist.as_str(), track.album.as_deref())
                 .map_or_else(
                     || track.artist.clone(),
                     |album| format!("{}  ·  {album}", track.artist),
                 );
+            if let Some(verdict) = self.soundproof_now_playing_label() {
+                metadata = format!("{metadata}  ·  {verdict}");
+            }
             frame.render_widget(
                 Paragraph::new(metadata)
                     .alignment(Alignment::Center)
@@ -1194,6 +1328,83 @@ impl App {
     fn spinner_frame(&self) -> &'static str {
         let frame = (self.animation_started.elapsed().as_millis() / 100) as usize;
         SPINNER_FRAMES[frame % SPINNER_FRAMES.len()]
+    }
+
+    fn soundproof_now_playing_label(&self) -> Option<String> {
+        if !self.config.soundproof.enabled || self.playback.track.is_none() {
+            return None;
+        }
+        Some(format_soundproof_label(
+            &self.soundproof_assessment,
+            self.soundproof_state.loading && self.soundproof_state.directory.is_none(),
+        ))
+    }
+
+    fn soundproof_vote_line(&self) -> Option<Line<'static>> {
+        if !self.config.soundproof.enabled || self.playback.track.is_none() {
+            return None;
+        }
+        let live = &self.soundproof_live;
+        let dim = Style::default().fg(Color::DarkGray);
+        let mut spans = vec![Span::styled("SoundProof ", dim)];
+        if live.voting() {
+            spans.push(Span::styled(
+                "submitting vote…",
+                Style::default().fg(Color::Yellow),
+            ));
+            return Some(Line::from(spans));
+        }
+        match live.state() {
+            LiveState::Loading => spans.push(Span::styled("checking votes…", dim)),
+            LiveState::Failed => {
+                spans.push(Span::styled("live votes unavailable  ·  R to retry", dim))
+            }
+            LiveState::Idle => spans.push(Span::styled("R to check votes", dim)),
+            LiveState::Ready => match live.status() {
+                Some(status) => {
+                    let vote_style = if status.human_votes == 0 && status.ai_votes == 0 {
+                        dim
+                    } else if status.ai_votes >= status.human_votes {
+                        Style::default().fg(Color::Red)
+                    } else {
+                        Style::default().fg(Color::Green)
+                    };
+                    spans.push(Span::styled(
+                        format!(
+                            "votes: {} human · {} AI",
+                            status.human_votes, status.ai_votes
+                        ),
+                        vote_style,
+                    ));
+                    if let Some(my_vote) = status.my_vote {
+                        spans.push(Span::styled(
+                            format!("  ·  your vote: {}", my_vote.label()),
+                            Style::default().fg(Color::Yellow),
+                        ));
+                    }
+                    if status.verified {
+                        spans.push(Span::styled("  ·  vote locked (verified)", dim));
+                    } else {
+                        spans.push(Span::styled("  ·  H: human  A: AI", dim));
+                    }
+                }
+                None => {
+                    spans.push(Span::styled("no community votes yet", dim));
+                    spans.push(Span::styled("  ·  H: human  A: AI", dim));
+                }
+            },
+        }
+        Some(Line::from(spans))
+    }
+
+    fn soundproof_now_playing_short_label(&self) -> Option<String> {
+        if !self.config.soundproof.enabled || self.playback.track.is_none() {
+            return None;
+        }
+        Some(format_soundproof_short_label(
+            &self.soundproof_assessment,
+            self.soundproof_state.loading && self.soundproof_state.directory.is_none(),
+        ))
     }
 
     fn render_lyrics(&self, frame: &mut Frame, area: Rect) {
@@ -1321,6 +1532,9 @@ impl App {
             status,
         );
         let current = self.playback.queue_index;
+        let soundproof_enabled = self.config.soundproof.enabled;
+        let soundproof_policy = self.soundproof_policy();
+        let soundproof_directory = self.soundproof_state.directory.as_ref();
         let items = self
             .playback
             .queue
@@ -1334,23 +1548,32 @@ impl App {
                     }
                     _ => track.artist.clone(),
                 };
+                let is_slop = soundproof_enabled
+                    && soundproof_policy
+                        .assess_credit(soundproof_directory, Some(&track.artist))
+                        .status
+                        == ArtistStatus::Ai;
+                let mut title_spans = vec![
+                    Span::styled(
+                        if is_current {
+                            "  ".to_owned()
+                        } else {
+                            format!("{:02}  ", index + 1)
+                        },
+                        Style::default().fg(if is_current { accent } else { Color::DarkGray }),
+                    ),
+                    Span::styled(
+                        track.title.clone(),
+                        Style::default()
+                            .fg(if is_current { accent } else { Color::White })
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ];
+                if is_slop {
+                    title_spans.push(slop_label());
+                }
                 ListItem::new(vec![
-                    Line::from(vec![
-                        Span::styled(
-                            if is_current {
-                                "  ".to_owned()
-                            } else {
-                                format!("{:02}  ", index + 1)
-                            },
-                            Style::default().fg(if is_current { accent } else { Color::DarkGray }),
-                        ),
-                        Span::styled(
-                            track.title.clone(),
-                            Style::default()
-                                .fg(if is_current { accent } else { Color::White })
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                    ]),
+                    Line::from(title_spans),
                     Line::styled(
                         format!("    {detail}"),
                         Style::default().fg(Color::DarkGray),
@@ -1450,6 +1673,9 @@ impl App {
                 count_area,
             );
             let selected = self.search_state.selected();
+            let soundproof_enabled = self.config.soundproof.enabled;
+            let soundproof_policy = self.soundproof_policy();
+            let soundproof_directory = self.soundproof_state.directory.as_ref();
             let items = self.search_items.iter().enumerate().map(|(index, item)| {
                 let is_selected = selected == Some(index);
                 let title_style = if is_selected && results_focused {
@@ -1466,8 +1692,19 @@ impl App {
                 } else {
                     Style::default().fg(Color::DarkGray)
                 };
+                let is_slop = soundproof_enabled
+                    && item.soundproof_credit().is_some_and(|credit| {
+                        soundproof_policy
+                            .assess_credit(soundproof_directory, Some(credit))
+                            .status
+                            == ArtistStatus::Ai
+                    });
+                let mut title_line = vec![Span::styled(item.title.clone(), title_style)];
+                if is_slop {
+                    title_line.push(slop_label());
+                }
                 ListItem::new(vec![
-                    Line::styled(item.title.clone(), title_style),
+                    Line::from(title_line),
                     Line::styled(format!("{} - {}", item.kind, item.detail), detail_style),
                 ])
             });
@@ -2163,6 +2400,55 @@ fn wrap_text(message: &str, max_width: usize) -> Vec<String> {
         lines.push(String::new());
     }
     lines
+}
+
+fn slop_label() -> Span<'static> {
+    Span::styled("  [ AI Slop ]", Style::default().fg(Color::Red))
+}
+
+fn format_soundproof_label(assessment: &ArtistAssessment, loading_without_data: bool) -> String {
+    match assessment.status {
+        ArtistStatus::Ai => {
+            if let Some(artist) = &assessment.artist {
+                format!("SoundProof: AI {}%", artist.ai_vote_percent())
+            } else {
+                "SoundProof: AI".to_owned()
+            }
+        }
+        ArtistStatus::Human => "SoundProof: Human".to_owned(),
+        ArtistStatus::Unknown => "SoundProof: No data".to_owned(),
+        ArtistStatus::Unavailable => {
+            if loading_without_data {
+                "SoundProof: Loading".to_owned()
+            } else {
+                format!("SoundProof: {}", status_label(ArtistStatus::Unavailable))
+            }
+        }
+    }
+}
+
+fn format_soundproof_short_label(
+    assessment: &ArtistAssessment,
+    loading_without_data: bool,
+) -> String {
+    match assessment.status {
+        ArtistStatus::Ai => {
+            if let Some(artist) = &assessment.artist {
+                format!("AI {}%", artist.ai_vote_percent())
+            } else {
+                "AI".to_owned()
+            }
+        }
+        ArtistStatus::Human => "Human".to_owned(),
+        ArtistStatus::Unknown => "No data".to_owned(),
+        ArtistStatus::Unavailable => {
+            if loading_without_data {
+                "SP: Loading".to_owned()
+            } else {
+                "SP: N/A".to_owned()
+            }
+        }
+    }
 }
 
 fn format_time(seconds: f64) -> String {

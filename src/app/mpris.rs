@@ -1,5 +1,5 @@
 use super::model::{PlaybackState, PlaybackStatus};
-use mpris_server::{Metadata, PlaybackStatus as MprisPlaybackStatus, Player, Time, TrackId};
+use mpris_server::{Metadata, PlaybackStatus as MprisPlaybackStatus, Time, TrackId};
 use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
@@ -9,8 +9,10 @@ use std::{
     time::Duration,
 };
 use tokio::{runtime, sync::mpsc as tokio_mpsc, task::LocalSet};
+use zbus::{self, fdo, object_server::InterfaceRef, object_server::SignalEmitter};
 
 const ARTWORK_DIR: &str = "/tmp/ytui";
+const MPRIS_OBJECT_PATH: &str = "/org/mpris/MediaPlayer2";
 
 #[derive(Debug)]
 pub(super) enum MprisCommand {
@@ -90,6 +92,234 @@ enum MprisUpdate {
     Seeked(i64),
 }
 
+struct CachedArtwork {
+    track_id: String,
+    source_url: String,
+    local_url: String,
+}
+
+struct MprisRootInterface {
+    commands: mpsc::Sender<MprisCommand>,
+}
+
+#[zbus::interface(name = "org.mpris.MediaPlayer2", introspection_docs = false)]
+impl MprisRootInterface {
+    async fn raise(&self) -> fdo::Result<()> {
+        Ok(())
+    }
+
+    async fn quit(&self) -> fdo::Result<()> {
+        let _ = self.commands.send(MprisCommand::Quit);
+        Ok(())
+    }
+
+    #[zbus(property)]
+    fn can_quit(&self) -> bool {
+        true
+    }
+
+    #[zbus(property)]
+    fn fullscreen(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn set_fullscreen(&self, _fullscreen: bool) -> zbus::Result<()> {
+        Ok(())
+    }
+
+    #[zbus(property)]
+    fn can_set_fullscreen(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn can_raise(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn has_track_list(&self) -> bool {
+        false
+    }
+
+    #[zbus(property)]
+    fn identity(&self) -> String {
+        "ytui".to_owned()
+    }
+
+    #[zbus(property)]
+    fn desktop_entry(&self) -> String {
+        String::new()
+    }
+
+    #[zbus(property)]
+    fn supported_uri_schemes(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    #[zbus(property)]
+    fn supported_mime_types(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+struct MprisPlayerInterface {
+    commands: mpsc::Sender<MprisCommand>,
+    playback_status: MprisPlaybackStatus,
+    metadata: Metadata,
+    position: Time,
+    can_go_next: bool,
+    can_go_previous: bool,
+    can_play: bool,
+    can_pause: bool,
+    can_seek: bool,
+}
+
+impl MprisPlayerInterface {
+    fn new(commands: mpsc::Sender<MprisCommand>) -> Self {
+        Self {
+            commands,
+            playback_status: MprisPlaybackStatus::Stopped,
+            metadata: metadata(None),
+            position: Time::ZERO,
+            can_go_next: false,
+            can_go_previous: false,
+            can_play: false,
+            can_pause: false,
+            can_seek: false,
+        }
+    }
+}
+
+#[zbus::interface(name = "org.mpris.MediaPlayer2.Player", introspection_docs = false)]
+impl MprisPlayerInterface {
+    async fn next(&self) -> fdo::Result<()> {
+        let _ = self.commands.send(MprisCommand::Next);
+        Ok(())
+    }
+
+    async fn previous(&self) -> fdo::Result<()> {
+        let _ = self.commands.send(MprisCommand::Previous);
+        Ok(())
+    }
+
+    async fn pause(&self) -> fdo::Result<()> {
+        let _ = self.commands.send(MprisCommand::Pause);
+        Ok(())
+    }
+
+    async fn play_pause(&self) -> fdo::Result<()> {
+        let _ = self.commands.send(MprisCommand::PlayPause);
+        Ok(())
+    }
+
+    async fn stop(&self) -> fdo::Result<()> {
+        let _ = self.commands.send(MprisCommand::Stop);
+        Ok(())
+    }
+
+    async fn play(&self) -> fdo::Result<()> {
+        let _ = self.commands.send(MprisCommand::Play);
+        Ok(())
+    }
+
+    async fn seek(&self, offset: Time) -> fdo::Result<()> {
+        let _ = self.commands.send(MprisCommand::Seek(offset.as_micros()));
+        Ok(())
+    }
+
+    async fn set_position(&self, track_id: TrackId, position: Time) -> fdo::Result<()> {
+        let _ = self.commands.send(MprisCommand::SetPosition {
+            track_id: track_id.to_string(),
+            position: position.as_micros(),
+        });
+        Ok(())
+    }
+
+    async fn open_uri(&self, _uri: String) -> fdo::Result<()> {
+        Ok(())
+    }
+
+    #[zbus(signal)]
+    async fn seeked(emitter: &SignalEmitter<'_>, position: Time) -> zbus::Result<()>;
+
+    #[zbus(property)]
+    fn playback_status(&self) -> MprisPlaybackStatus {
+        self.playback_status
+    }
+
+    #[zbus(property)]
+    fn rate(&self) -> f64 {
+        1.0
+    }
+
+    #[zbus(property)]
+    fn set_rate(&self, _rate: f64) -> zbus::Result<()> {
+        Ok(())
+    }
+
+    #[zbus(property)]
+    fn metadata(&self) -> Metadata {
+        self.metadata.clone()
+    }
+
+    #[zbus(property)]
+    fn volume(&self) -> f64 {
+        1.0
+    }
+
+    #[zbus(property)]
+    fn set_volume(&self, _volume: f64) -> zbus::Result<()> {
+        Ok(())
+    }
+
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn position(&self) -> Time {
+        self.position
+    }
+
+    #[zbus(property)]
+    fn minimum_rate(&self) -> f64 {
+        1.0
+    }
+
+    #[zbus(property)]
+    fn maximum_rate(&self) -> f64 {
+        1.0
+    }
+
+    #[zbus(property)]
+    fn can_go_next(&self) -> bool {
+        self.can_go_next
+    }
+
+    #[zbus(property)]
+    fn can_go_previous(&self) -> bool {
+        self.can_go_previous
+    }
+
+    #[zbus(property)]
+    fn can_play(&self) -> bool {
+        self.can_play
+    }
+
+    #[zbus(property)]
+    fn can_pause(&self) -> bool {
+        self.can_pause
+    }
+
+    #[zbus(property)]
+    fn can_seek(&self) -> bool {
+        self.can_seek
+    }
+
+    #[zbus(property(emits_changed_signal = "false"))]
+    fn can_control(&self) -> bool {
+        true
+    }
+}
+
 pub(super) struct MprisService {
     updates: Option<tokio_mpsc::UnboundedSender<MprisUpdate>>,
     commands: Receiver<MprisCommand>,
@@ -160,53 +390,70 @@ async fn serve(
     mut updates: tokio_mpsc::UnboundedReceiver<MprisUpdate>,
     commands: mpsc::Sender<MprisCommand>,
 ) {
-    let Ok(player) = Player::builder(&format!("ytui.instance{}", std::process::id()))
-        .identity("ytui")
-        .can_quit(true)
-        .can_control(true)
-        .build()
+    let Ok(builder) = zbus::connection::Builder::session() else {
+        return;
+    };
+    let Ok(builder) = builder.serve_at(
+        MPRIS_OBJECT_PATH,
+        MprisRootInterface {
+            commands: commands.clone(),
+        },
+    ) else {
+        return;
+    };
+    let Ok(builder) = builder.serve_at(MPRIS_OBJECT_PATH, MprisPlayerInterface::new(commands))
+    else {
+        return;
+    };
+    let bus_name = format!("org.mpris.MediaPlayer2.ytui.instance{}", std::process::id());
+    let Ok(builder) = builder.name(bus_name) else {
+        return;
+    };
+    let Ok(connection) = builder.build().await else {
+        return;
+    };
+    let Ok(player) = connection
+        .object_server()
+        .interface::<_, MprisPlayerInterface>(MPRIS_OBJECT_PATH)
         .await
     else {
         return;
     };
-    connect_commands(&player, commands);
-    tokio::task::spawn_local(player.run());
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(10))
         .build()
         .ok();
+    let (artwork_sender, mut artwork_receiver) = tokio_mpsc::unbounded_channel::<CachedArtwork>();
     let mut previous: Option<MprisSnapshot> = None;
-    while let Some(update) = updates.recv().await {
-        let result = match update {
-            MprisUpdate::Snapshot(mut snapshot) => {
-                let artwork_changed = previous.as_ref().and_then(|previous| {
-                    previous
-                        .track
-                        .as_ref()
-                        .and_then(|track| track.art_url.as_deref())
-                }) != snapshot
-                    .track
-                    .as_ref()
-                    .and_then(|track| track.art_url.as_deref());
-                if artwork_changed
-                    && let Some(url) = snapshot
-                        .track
-                        .as_mut()
-                        .and_then(|track| track.art_url.as_mut())
-                    && let Some(client) = &client
-                    && let Some(local) = cache_artwork(client, url).await
-                {
-                    *url = local;
+    loop {
+        let result = tokio::select! {
+            update = updates.recv() => {
+                let Some(update) = update else { break };
+                match update {
+                    MprisUpdate::Snapshot(snapshot) => {
+                        let artwork_changed = artwork_key(previous.as_ref()) != artwork_key(Some(&snapshot));
+                        let result = apply_snapshot(&player, &snapshot, previous.as_ref()).await;
+                        if result.is_ok() {
+                            if artwork_changed {
+                                cache_snapshot_artwork(
+                                    client.as_ref(),
+                                    &artwork_sender,
+                                    &snapshot,
+                                );
+                            }
+                            previous = Some(snapshot);
+                        }
+                        result
+                    }
+                    MprisUpdate::Seeked(position) => {
+                        let position = Time::from_micros(position);
+                        set_position_and_emit_seeked(&player, position).await
+                    }
                 }
-                let result = apply_snapshot(&player, &snapshot, previous.as_ref()).await;
-                previous = Some(snapshot);
-                result
             }
-            MprisUpdate::Seeked(position) => {
-                let position = Time::from_micros(position);
-                player.set_position(position);
-                player.seeked(position).await
+            Some(artwork) = artwork_receiver.recv() => {
+                apply_cached_artwork(&player, previous.as_ref(), artwork).await
             }
         };
         if result.is_err() {
@@ -215,77 +462,108 @@ async fn serve(
     }
 }
 
-fn connect_commands(player: &Player, commands: mpsc::Sender<MprisCommand>) {
-    let sender = commands.clone();
-    player.connect_next(move |_| {
-        let _ = sender.send(MprisCommand::Next);
-    });
-    let sender = commands.clone();
-    player.connect_previous(move |_| {
-        let _ = sender.send(MprisCommand::Previous);
-    });
-    let sender = commands.clone();
-    player.connect_pause(move |_| {
-        let _ = sender.send(MprisCommand::Pause);
-    });
-    let sender = commands.clone();
-    player.connect_play_pause(move |_| {
-        let _ = sender.send(MprisCommand::PlayPause);
-    });
-    let sender = commands.clone();
-    player.connect_stop(move |_| {
-        let _ = sender.send(MprisCommand::Stop);
-    });
-    let sender = commands.clone();
-    player.connect_play(move |_| {
-        let _ = sender.send(MprisCommand::Play);
-    });
-    let sender = commands.clone();
-    player.connect_seek(move |_, offset| {
-        let _ = sender.send(MprisCommand::Seek(offset.as_micros()));
-    });
-    let sender = commands.clone();
-    player.connect_set_position(move |_, track_id, position| {
-        let _ = sender.send(MprisCommand::SetPosition {
-            track_id: track_id.to_string(),
-            position: position.as_micros(),
-        });
-    });
-    player.connect_quit(move |_| {
-        let _ = commands.send(MprisCommand::Quit);
+fn artwork_key(snapshot: Option<&MprisSnapshot>) -> Option<(&str, &str)> {
+    snapshot.and_then(|snapshot| {
+        let track = snapshot.track.as_ref()?;
+        Some((track.id.as_str(), track.art_url.as_deref()?))
+    })
+}
+
+fn cache_snapshot_artwork(
+    client: Option<&reqwest::Client>,
+    sender: &tokio_mpsc::UnboundedSender<CachedArtwork>,
+    snapshot: &MprisSnapshot,
+) {
+    let Some(client) = client.cloned() else {
+        return;
+    };
+    let Some(track) = snapshot.track.as_ref() else {
+        return;
+    };
+    let Some(source_url) = track.art_url.clone() else {
+        return;
+    };
+    let track_id = track.id.clone();
+    let sender = sender.clone();
+    tokio::task::spawn_local(async move {
+        let Some(local_url) = cache_artwork(&client, &source_url).await else {
+            return;
+        };
+        if local_url != source_url {
+            let _ = sender.send(CachedArtwork {
+                track_id,
+                source_url,
+                local_url,
+            });
+        }
     });
 }
 
+async fn apply_cached_artwork(
+    player: &InterfaceRef<MprisPlayerInterface>,
+    current: Option<&MprisSnapshot>,
+    artwork: CachedArtwork,
+) -> zbus::Result<()> {
+    let Some(track) = current
+        .and_then(|snapshot| snapshot.track.as_ref())
+        .filter(|track| {
+            track.id == artwork.track_id && track.art_url.as_deref() == Some(&artwork.source_url)
+        })
+    else {
+        return Ok(());
+    };
+    let mut track = track.clone();
+    track.art_url = Some(artwork.local_url);
+    let mut interface = player.get_mut().await;
+    interface.metadata = metadata(Some(&track));
+    interface.metadata_changed(player.signal_emitter()).await
+}
+
 async fn apply_snapshot(
-    player: &Player,
+    player: &InterfaceRef<MprisPlayerInterface>,
     snapshot: &MprisSnapshot,
     previous: Option<&MprisSnapshot>,
-) -> mpris_server::zbus::Result<()> {
+) -> zbus::Result<()> {
+    let mut interface = player.get_mut().await;
+    let emitter = player.signal_emitter();
     if previous.is_none_or(|previous| previous.status != snapshot.status) {
-        player.set_playback_status(snapshot.status).await?;
+        interface.playback_status = snapshot.status;
+        interface.playback_status_changed(emitter).await?;
     }
     if previous.is_none_or(|previous| previous.track != snapshot.track) {
-        player
-            .set_metadata(metadata(snapshot.track.as_ref()))
-            .await?;
+        interface.metadata = metadata(snapshot.track.as_ref());
+        interface.metadata_changed(emitter).await?;
     }
     if previous.is_none_or(|previous| previous.can_go_next != snapshot.can_go_next) {
-        player.set_can_go_next(snapshot.can_go_next).await?;
+        interface.can_go_next = snapshot.can_go_next;
+        interface.can_go_next_changed(emitter).await?;
     }
     if previous.is_none_or(|previous| previous.can_go_previous != snapshot.can_go_previous) {
-        player.set_can_go_previous(snapshot.can_go_previous).await?;
+        interface.can_go_previous = snapshot.can_go_previous;
+        interface.can_go_previous_changed(emitter).await?;
     }
     if previous.is_none_or(|previous| previous.can_play != snapshot.can_play) {
-        player.set_can_play(snapshot.can_play).await?;
+        interface.can_play = snapshot.can_play;
+        interface.can_play_changed(emitter).await?;
     }
     if previous.is_none_or(|previous| previous.can_pause != snapshot.can_pause) {
-        player.set_can_pause(snapshot.can_pause).await?;
+        interface.can_pause = snapshot.can_pause;
+        interface.can_pause_changed(emitter).await?;
     }
     if previous.is_none_or(|previous| previous.can_seek != snapshot.can_seek) {
-        player.set_can_seek(snapshot.can_seek).await?;
+        interface.can_seek = snapshot.can_seek;
+        interface.can_seek_changed(emitter).await?;
     }
-    player.set_position(Time::from_micros(snapshot.position));
+    interface.position = Time::from_micros(snapshot.position);
     Ok(())
+}
+
+async fn set_position_and_emit_seeked(
+    player: &InterfaceRef<MprisPlayerInterface>,
+    position: Time,
+) -> zbus::Result<()> {
+    player.get_mut().await.position = position;
+    MprisPlayerInterface::seeked(player.signal_emitter(), position).await
 }
 
 fn metadata(track: Option<&MprisTrack>) -> Metadata {
@@ -375,7 +653,14 @@ fn track_id(video_id: &str) -> String {
 mod tests {
     use super::*;
     use crate::app::model::PlaybackTrack;
-    use std::time::Duration;
+    use std::{
+        io::{Read, Write},
+        net::TcpListener,
+        sync::mpsc as std_mpsc,
+        thread,
+        time::Duration,
+    };
+    use zbus::blocking::{Connection, Proxy};
 
     #[test]
     fn creates_valid_collision_resistant_track_paths() {
@@ -448,6 +733,36 @@ mod tests {
     }
 
     #[test]
+    fn exposes_capabilities_at_every_queue_boundary() {
+        let cases = [
+            (0, None, false, false),
+            (2, None, false, false),
+            (1, Some(0), false, false),
+            (3, Some(0), true, false),
+            (3, Some(1), true, true),
+            (3, Some(2), false, true),
+        ];
+
+        for (queue_len, queue_index, expected_next, expected_previous) in cases {
+            let queue = (0..queue_len)
+                .map(|index| test_track(&format!("track-{index}"), None))
+                .collect::<Vec<_>>();
+            let track = queue_index.and_then(|index| queue.get(index).cloned());
+            let playback = PlaybackState {
+                queue,
+                queue_index,
+                track,
+                ..Default::default()
+            };
+
+            let snapshot = MprisSnapshot::from_playback(&playback, false);
+
+            assert_eq!(snapshot.can_go_next, expected_next);
+            assert_eq!(snapshot.can_go_previous, expected_previous);
+        }
+    }
+
+    #[test]
     fn maps_artwork_to_a_local_cache_file() {
         let url = "https://example.com/art.jpg";
         let path = artwork_cache_path(url);
@@ -471,17 +786,21 @@ mod tests {
         std::fs::create_dir_all(ARTWORK_DIR).expect("cache directory should be creatable");
         std::fs::write(&cached_path, b"fake-artwork").expect("seeded artwork should be writable");
         let expected_file_url = file_url(&cached_path);
-        let playback = PlaybackState {
-            track: Some(PlaybackTrack {
-                video_id: "test-id".to_owned(),
-                title: "Test Track".to_owned(),
-                artist: "Test Artist".to_owned(),
-                album: Some("Test Album".to_owned()),
-                art_url: Some(art_url),
-                duration: Some("1:00".to_owned()),
-                views: None,
-                likes: None,
-            }),
+        let first = PlaybackTrack {
+            video_id: "test-id".to_owned(),
+            title: "Test Track".to_owned(),
+            artist: "Test Artist".to_owned(),
+            album: Some("Test Album".to_owned()),
+            art_url: Some(art_url),
+            duration: Some("1:00".to_owned()),
+            views: None,
+            likes: None,
+        };
+        let second = test_track("second-id", None);
+        let mut playback = PlaybackState {
+            queue: vec![first.clone(), second.clone()],
+            queue_index: Some(0),
+            track: Some(first.clone()),
             status: PlaybackStatus::Paused,
             duration: 60.0,
             ..Default::default()
@@ -500,6 +819,15 @@ mod tests {
             None
         });
         let player_name = player_name.expect("ytui MPRIS service should register");
+        let connection = Connection::session().expect("session bus should be available");
+        let destination = format!("org.mpris.MediaPlayer2.{player_name}");
+        let player = Proxy::new(
+            &connection,
+            destination.as_str(),
+            "/org/mpris/MediaPlayer2",
+            "org.mpris.MediaPlayer2.Player",
+        )
+        .expect("MPRIS player proxy should be created");
 
         let artwork_present = (0..20).any(|_| {
             let output = std::process::Command::new("playerctl")
@@ -528,6 +856,79 @@ mod tests {
             false
         });
         assert!(album_present, "ytui should publish xesam:album");
+        assert!(
+            wait_for_capabilities(&player, true, false),
+            "the first queue item should only expose Next"
+        );
+        assert_unknown_property(player.get_property::<String>("LoopStatus"), "LoopStatus");
+        assert_unknown_property(player.get_property::<bool>("Shuffle"), "Shuffle");
+        let introspection = player
+            .introspect()
+            .expect("the MPRIS object should be introspectable");
+        assert!(!introspection.contains("property name=\"LoopStatus\""));
+        assert!(!introspection.contains("property name=\"Shuffle\""));
+
+        let listener =
+            TcpListener::bind("127.0.0.1:0").expect("the delayed artwork server should bind");
+        let slow_art_url = format!(
+            "http://{}/art.jpg",
+            listener
+                .local_addr()
+                .expect("the delayed artwork server should have an address")
+        );
+        let (requested_sender, requested_receiver) = std_mpsc::channel();
+        let (release_sender, release_receiver) = std_mpsc::channel();
+        let artwork_server = thread::spawn(move || {
+            let (mut stream, _) = listener
+                .accept()
+                .expect("the delayed artwork server should accept a request");
+            let mut request = [0_u8; 1];
+            stream
+                .read_exact(&mut request)
+                .expect("the delayed artwork server should read the request");
+            requested_sender
+                .send(())
+                .expect("the test should observe the artwork request");
+            release_receiver
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the test should release the artwork response");
+            stream
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: image/jpeg\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfake",
+                )
+                .expect("the delayed artwork server should send a response");
+        });
+
+        let mut delayed_second = second;
+        delayed_second.art_url = Some(slow_art_url);
+        playback.queue[1] = delayed_second.clone();
+        playback.queue_index = Some(1);
+        playback.track = Some(delayed_second);
+        service.publish(MprisSnapshot::from_playback(&playback, true));
+        requested_receiver
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ytui should request the new artwork");
+        let last_item_updated = wait_for_capabilities(&player, false, true);
+
+        playback.queue_index = Some(0);
+        playback.track = Some(first);
+        service.publish(MprisSnapshot::from_playback(&playback, true));
+        let first_item_restored = wait_for_capabilities(&player, true, false);
+
+        release_sender
+            .send(())
+            .expect("the delayed artwork response should be released");
+        artwork_server
+            .join()
+            .expect("the delayed artwork server should stop");
+        assert!(
+            last_item_updated,
+            "capabilities should update before artwork finishes downloading"
+        );
+        assert!(
+            first_item_restored,
+            "artwork downloads should not block later capability updates"
+        );
 
         let command_sent = (0..20).any(|_| {
             let status = std::process::Command::new("playerctl")
@@ -548,5 +949,48 @@ mod tests {
             std::thread::sleep(Duration::from_millis(50));
         }
         panic!("ytui did not receive the MPRIS command");
+    }
+
+    fn test_track(video_id: &str, art_url: Option<String>) -> PlaybackTrack {
+        PlaybackTrack {
+            video_id: video_id.to_owned(),
+            title: video_id.to_owned(),
+            artist: "Test Artist".to_owned(),
+            album: None,
+            art_url,
+            duration: Some("1:00".to_owned()),
+            views: None,
+            likes: None,
+        }
+    }
+
+    fn wait_for_capabilities(
+        player: &Proxy<'_>,
+        expected_next: bool,
+        expected_previous: bool,
+    ) -> bool {
+        (0..20).any(|_| {
+            let can_go_next = player.get_property::<bool>("CanGoNext").ok();
+            let can_go_previous = player.get_property::<bool>("CanGoPrevious").ok();
+            if can_go_next == Some(expected_next) && can_go_previous == Some(expected_previous) {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(50));
+            false
+        })
+    }
+
+    fn assert_unknown_property<T>(result: zbus::Result<T>, property: &str) {
+        let Err(error) = result else {
+            panic!("{property} should be absent")
+        };
+        assert!(
+            matches!(
+                error,
+                zbus::Error::FDO(ref error)
+                    if matches!(**error, zbus::fdo::Error::UnknownProperty(_))
+            ),
+            "{property} should be absent, got {error:?}"
+        );
     }
 }

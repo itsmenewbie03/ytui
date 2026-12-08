@@ -384,6 +384,33 @@ pub enum MixKind {
     Crossfade,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TempoMatchMode {
+    Normal,
+    /// The incoming analysis is roughly twice the outgoing tempo, so every
+    /// second incoming beat is aligned to the outgoing grid.
+    HalfTime,
+    /// The incoming analysis is roughly half the outgoing tempo, so its beats
+    /// are treated as the slower half of the outgoing grid.
+    DoubleTime,
+}
+
+impl TempoMatchMode {
+    pub fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Normal => None,
+            Self::HalfTime => Some("half-time"),
+            Self::DoubleTime => Some("double-time"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct TempoMatch {
+    ratio: f64,
+    mode: TempoMatchMode,
+}
+
 #[derive(Clone, Debug)]
 pub struct MixPlan {
     pub outgoing_video_id: String,
@@ -391,6 +418,7 @@ pub struct MixPlan {
     pub outgoing_bpm: f32,
     pub incoming_bpm: f32,
     pub tempo_ratio: f64,
+    pub tempo_match_mode: TempoMatchMode,
     /// Seconds into the outgoing track where the blend begins.
     pub mix_start: f64,
     /// Seconds into the incoming track where it starts.
@@ -409,6 +437,21 @@ pub struct MixPlan {
 impl MixPlan {
     pub fn incoming_bpm_after_match(&self) -> f32 {
         (f64::from(self.incoming_bpm) * self.tempo_ratio) as f32
+    }
+
+    pub fn tempo_label(&self) -> String {
+        if let Some(mode) = self.tempo_match_mode.label() {
+            format!(
+                "{:.0}↔{:.0} BPM · {mode}",
+                self.outgoing_bpm, self.incoming_bpm
+            )
+        } else {
+            format!(
+                "{:.0}→{:.0} BPM",
+                self.outgoing_bpm,
+                self.incoming_bpm_after_match()
+            )
+        }
     }
 
     pub fn preload_at(&self) -> f64 {
@@ -457,6 +500,7 @@ pub fn plan_transition(
                 outgoing_bpm: outgoing.bpm,
                 incoming_bpm: incoming.bpm,
                 tempo_ratio: 1.0,
+                tempo_match_mode: TempoMatchMode::Normal,
                 mix_start: (content_end - blend).max(0.0),
                 incoming_cue,
                 blend_duration: blend,
@@ -475,8 +519,7 @@ pub fn plan_transition(
         return fallback();
     }
 
-    let Some(tempo_ratio) = choose_tempo_ratio(f64::from(outgoing.bpm), f64::from(incoming.bpm))
-    else {
+    let Some(tempo_match) = choose_tempo_match(outgoing, incoming) else {
         // A pair with trustworthy grids but an uncomfortably large stretch is
         // still richer than an unanalysed pair. Keep both decks at their native
         // speed and hide the unmatched kicks behind a short filter handoff.
@@ -505,6 +548,7 @@ pub fn plan_transition(
                 outgoing_bpm: outgoing.bpm,
                 incoming_bpm: incoming.bpm,
                 tempo_ratio: 1.0,
+                tempo_match_mode: TempoMatchMode::Normal,
                 mix_start,
                 incoming_cue,
                 blend_duration,
@@ -622,7 +666,8 @@ pub fn plan_transition(
             incoming_video_id: incoming_video_id.to_owned(),
             outgoing_bpm: outgoing.bpm,
             incoming_bpm: incoming.bpm,
-            tempo_ratio,
+            tempo_ratio: tempo_match.ratio,
+            tempo_match_mode: tempo_match.mode,
             mix_start,
             incoming_cue,
             blend_duration,
@@ -718,16 +763,66 @@ pub fn vocal_overlap(
 }
 
 /// Picks the least disruptive of normal, double-time and half-time matching.
-fn choose_tempo_ratio(outgoing_bpm: f64, incoming_bpm: f64) -> Option<f64> {
+fn choose_tempo_match(outgoing: &TrackAnalysis, incoming: &TrackAnalysis) -> Option<TempoMatch> {
+    let outgoing_bpm = f64::from(outgoing.bpm);
+    let incoming_bpm = f64::from(incoming.bpm);
     if outgoing_bpm < f64::from(MIN_BPM) || incoming_bpm < f64::from(MIN_BPM) {
         return None;
     }
     let base = outgoing_bpm / incoming_bpm;
-    [base, base * 2.0, base / 2.0]
-        .into_iter()
-        .filter(|ratio| (0.5..=2.0).contains(ratio))
-        .min_by(|left, right| left.ln().abs().total_cmp(&right.ln().abs()))
-        .filter(|ratio| (MIN_TEMPO_RATIO..=MAX_TEMPO_RATIO).contains(ratio))
+    [
+        TempoMatch {
+            ratio: base,
+            mode: TempoMatchMode::Normal,
+        },
+        TempoMatch {
+            ratio: base * 2.0,
+            mode: TempoMatchMode::HalfTime,
+        },
+        TempoMatch {
+            ratio: base / 2.0,
+            mode: TempoMatchMode::DoubleTime,
+        },
+    ]
+    .into_iter()
+    .filter(|candidate| (0.5..=2.0).contains(&candidate.ratio))
+    .min_by(|left, right| left.ratio.ln().abs().total_cmp(&right.ratio.ln().abs()))
+    .filter(|candidate| {
+        (MIN_TEMPO_RATIO..=MAX_TEMPO_RATIO).contains(&candidate.ratio)
+            && (candidate.mode == TempoMatchMode::Normal
+                || supports_half_double_time(outgoing, incoming))
+    })
+}
+
+/// Half/double-time arithmetic is only trustworthy when both analyses contain
+/// stable bar structure. Otherwise unrelated tempi can look compatible merely
+/// because one reported number is close to twice the other.
+fn supports_half_double_time(outgoing: &TrackAnalysis, incoming: &TrackAnalysis) -> bool {
+    outgoing.grid_stability >= 0.55
+        && incoming.grid_stability >= 0.55
+        && downbeats_form_bars(outgoing)
+        && downbeats_form_bars(incoming)
+}
+
+fn downbeats_form_bars(analysis: &TrackAnalysis) -> bool {
+    if analysis.downbeats.len() < 6 || analysis.bpm < MIN_BPM {
+        return false;
+    }
+    let expected = analysis.bar_seconds();
+    let spans = analysis
+        .downbeats
+        .windows(2)
+        .map(|pair| f64::from(pair[1] - pair[0]))
+        .filter(|span| span.is_finite() && *span > 0.0)
+        .collect::<Vec<_>>();
+    if spans.len() < 5 {
+        return false;
+    }
+    let agreeing = spans
+        .iter()
+        .filter(|span| (**span - expected).abs() <= expected * 0.15)
+        .count();
+    agreeing * 4 >= spans.len() * 3
 }
 
 /// Where `time` falls inside its own local beat: seconds since the last beat
@@ -1004,13 +1099,13 @@ pub fn blend_filters(progress: f64, clash: f64) -> (Option<f64>, Option<f64>) {
     let open_by = ramp(0.45, 0.70, clash);
     let remaining = (1.0 - progress / open_by).clamp(0.0, 1.0);
     let high_pass = glide(20.0, entry, remaining.powf(0.35));
-    let high_pass = (high_pass > 40.0).then(|| quantize_hz(high_pass));
+    let high_pass = (high_pass > 40.0).then(|| high_pass.round());
 
     let exit_from = ramp(0.30, 0.12, clash);
     let amount = ((progress - exit_from) / (1.0 - exit_from)).clamp(0.0, 1.0);
     let floor = glide(2_200.0, 1_100.0, clash);
     let low_pass = glide(20_000.0, floor, amount);
-    let low_pass = (low_pass < 19_500.0).then(|| quantize_hz(low_pass));
+    let low_pass = (low_pass < 19_500.0).then(|| low_pass.round());
 
     (low_pass, high_pass)
 }
@@ -1023,15 +1118,17 @@ pub fn filter_transition_filters(progress: f64, clash: f64) -> (Option<f64>, Opt
     let progress = progress.clamp(0.0, 1.0);
     let clash = clash.clamp(0.0, 1.0);
     let floor = glide(300.0, 1_100.0, clash);
-    let outgoing = glide(7_000.0, floor, progress.powf(0.75));
+    // Start neutral and close smoothly. Jumping straight to 7 kHz at the first
+    // transition tick was itself a one-time coefficient discontinuity.
+    let outgoing = glide(20_000.0, floor, progress.powf(0.65));
 
     let entry = glide(900.0, 1_400.0, clash);
     let open_by = ramp(0.45, 0.65, clash);
     let remaining = (1.0 - progress / open_by).clamp(0.0, 1.0);
     let incoming = glide(20.0, entry, remaining.powf(0.4));
     (
-        Some(quantize_hz(outgoing)),
-        (incoming > 40.0).then(|| quantize_hz(incoming)),
+        (outgoing < 19_500.0).then(|| outgoing.round()),
+        (incoming > 40.0).then(|| incoming.round()),
     )
 }
 
@@ -1059,32 +1156,41 @@ pub fn bass_swap_high_pass(
     let outgoing = glide(20.0, 200.0, handover);
     let incoming = glide(200.0, 20.0, handover);
     (
-        (outgoing > 40.0).then(|| quantize_hz(outgoing)),
-        (incoming > 40.0).then(|| quantize_hz(incoming)),
+        (outgoing > 40.0).then(|| outgoing.round()),
+        (incoming > 40.0).then(|| incoming.round()),
     )
 }
 
-pub fn high_pass_filter(hz: f64) -> String {
-    format!("highpass=f={hz:.0}")
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MixFilter {
+    pub low_pass_hz: Option<f64>,
+    pub high_pass_hz: Option<f64>,
 }
 
-pub fn low_pass_filter(hz: f64) -> String {
-    format!("lowpass=f={hz:.0}")
-}
+impl MixFilter {
+    pub const fn neutral() -> Self {
+        Self {
+            low_pass_hz: None,
+            high_pass_hz: None,
+        }
+    }
 
-fn quantize_hz(hz: f64) -> f64 {
-    (hz / 100.0).round() * 100.0
-}
-
-/// Joins non-empty filters into one mpv `af` chain.
-pub fn audio_filter_chain(parts: &[Option<String>]) -> Option<String> {
-    let chain = parts
-        .iter()
-        .flatten()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(",");
-    (!chain.is_empty()).then_some(chain)
+    /// True when at least one corner has moved enough to be worth an IPC round
+    /// trip. Sub-percent moves are inaudible and would otherwise flood mpv at
+    /// the UI tick rate.
+    pub fn differs_from(self, other: Self) -> bool {
+        fn moved(left: Option<f64>, right: Option<f64>) -> bool {
+            match (left, right) {
+                (None, None) => false,
+                (Some(left), Some(right)) => {
+                    let scale = left.abs().max(right.abs()).max(1.0);
+                    (left - right).abs() >= (scale * 0.005).max(1.0)
+                }
+                _ => true,
+            }
+        }
+        moved(self.low_pass_hz, other.low_pass_hz) || moved(self.high_pass_hz, other.high_pass_hz)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1095,9 +1201,9 @@ pub struct Transition {
     pub handoff_done: bool,
     pub incoming_position: f64,
     /// Filter last sent to the active wall-clock deck (`self.player`).
-    pub last_active_filter: Option<String>,
+    pub last_active_filter: Option<MixFilter>,
     /// Filter last sent to the retiring deck (`self.mix_player`).
-    pub last_retiring_filter: Option<String>,
+    pub last_retiring_filter: Option<MixFilter>,
     /// When the transition was paused, so wall-clock progress can be frozen.
     paused_at: Option<Instant>,
     paused_total: Duration,
@@ -1117,8 +1223,10 @@ impl Transition {
             incoming_loaded: false,
             started_at: None,
             handoff_done: false,
-            last_active_filter: None,
-            last_retiring_filter: None,
+            // Both decks are spawned with a neutral graph. Recording that here
+            // keeps the first tick from resending it before the graph is ready.
+            last_active_filter: Some(MixFilter::neutral()),
+            last_retiring_filter: Some(MixFilter::neutral()),
             paused_at: None,
             paused_total: Duration::ZERO,
             phase_pulse_until: None,
@@ -1696,14 +1804,53 @@ mod tests {
 
     #[test]
     fn tempo_matching_prefers_small_changes_and_double_time() {
-        assert!((choose_tempo_ratio(120.0, 128.0).unwrap() - 0.9375).abs() < 1e-9);
-        assert!(choose_tempo_ratio(120.0, 70.0).is_none());
-        assert!(choose_tempo_ratio(120.0, 175.0).is_none());
+        let normal = choose_tempo_match(&analysis(120.0, 0.8, 240.0), &analysis(128.0, 0.8, 240.0))
+            .expect("normal match");
+        assert!((normal.ratio - 0.9375).abs() < 1e-9);
+        assert_eq!(normal.mode, TempoMatchMode::Normal);
+        assert!(
+            choose_tempo_match(&analysis(120.0, 0.8, 240.0), &analysis(70.0, 0.8, 240.0)).is_none()
+        );
+        assert!(
+            choose_tempo_match(&analysis(120.0, 0.8, 240.0), &analysis(175.0, 0.8, 240.0))
+                .is_none()
+        );
     }
 
     #[test]
     fn tempo_matching_rejects_a_122_to_136_bpm_stretch() {
-        assert!(choose_tempo_ratio(122.0, 136.0).is_none());
+        assert!(
+            choose_tempo_match(&analysis(122.0, 0.8, 240.0), &analysis(136.0, 0.8, 240.0))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn half_time_matching_requires_stable_bar_structure() {
+        let outgoing = analysis(67.0, 0.8, 240.0);
+        let incoming = analysis(133.0, 0.8, 240.0);
+        let matched = choose_tempo_match(&outgoing, &incoming).expect("half-time match");
+        assert_eq!(matched.mode, TempoMatchMode::HalfTime);
+        assert!((matched.ratio - 134.0 / 133.0).abs() < 1e-6);
+        let plan =
+            plan_transition("out", &outgoing, 240.0, "in", &incoming, 8, 12.0).expect("transition");
+        assert_eq!(plan.kind, MixKind::Beatmatched);
+        assert_eq!(plan.tempo_match_mode, TempoMatchMode::HalfTime);
+        assert_eq!(plan.tempo_label(), "67↔133 BPM · half-time");
+
+        let weak_outgoing = analysis(67.0, 0.4, 240.0);
+        assert!(choose_tempo_match(&weak_outgoing, &incoming).is_none());
+        let plan = plan_transition("out", &weak_outgoing, 240.0, "in", &incoming, 8, 12.0)
+            .expect("filter transition");
+        assert_eq!(plan.kind, MixKind::DjFilter);
+
+        let mut irregular = incoming;
+        for (index, downbeat) in irregular.downbeats.iter_mut().enumerate() {
+            if index % 2 == 1 {
+                *downbeat += 0.8;
+            }
+        }
+        assert!(choose_tempo_match(&outgoing, &irregular).is_none());
     }
 
     #[test]
@@ -1874,14 +2021,52 @@ mod tests {
     #[test]
     fn unmatched_tempos_get_a_deep_filter_ride() {
         let (out_start, incoming_start) = filter_transition_filters(0.0, 0.0);
+        let (out_moving, _) = filter_transition_filters(0.1, 0.0);
         let (out_end, incoming_end) = filter_transition_filters(1.0, 0.0);
+        assert!(
+            out_start.is_none(),
+            "the outgoing filter must start neutral"
+        );
+        assert!(out_moving.is_some());
         assert!(incoming_start.is_some());
         assert!(incoming_end.is_none());
         assert!(
-            out_end.expect("outgoing filter") < out_start.expect("outgoing filter"),
+            out_end.expect("outgoing filter") < out_moving.expect("outgoing filter"),
             "the outgoing low-pass should close across the handoff",
         );
         assert!(out_end.unwrap() <= 400.0);
+    }
+
+    #[test]
+    fn new_transitions_start_from_neutral_deck_graphs() {
+        let outgoing = analysis(120.0, 0.8, 240.0);
+        let incoming = analysis(128.0, 0.8, 240.0);
+        let plan =
+            plan_transition("out", &outgoing, 240.0, "in", &incoming, 8, 12.0).expect("plan");
+
+        let transition = Transition::new(plan);
+
+        // A non-neutral spawn graph would be restored by mpv on the first seek.
+        assert_eq!(transition.last_active_filter, Some(MixFilter::neutral()));
+        assert_eq!(transition.last_retiring_filter, Some(MixFilter::neutral()));
+    }
+
+    #[test]
+    fn insignificant_filter_moves_do_not_trigger_commands() {
+        let baseline = MixFilter {
+            low_pass_hz: Some(10_000.0),
+            high_pass_hz: Some(200.0),
+        };
+        assert!(!baseline.differs_from(baseline));
+        assert!(!baseline.differs_from(MixFilter {
+            low_pass_hz: Some(10_020.0),
+            high_pass_hz: Some(200.5),
+        }));
+        assert!(baseline.differs_from(MixFilter {
+            low_pass_hz: Some(9_900.0),
+            high_pass_hz: Some(200.0),
+        }));
+        assert!(baseline.differs_from(MixFilter::neutral()));
     }
 
     #[test]
@@ -1897,19 +2082,6 @@ mod tests {
         let trim = 1.0 / (plain_outgoing + plain_incoming).sqrt();
         assert!((safe.0 - plain_outgoing * trim).abs() < 1e-9);
         assert!((safe.1 - plain_incoming * trim).abs() < 1e-9);
-    }
-
-    #[test]
-    fn filter_chain_skips_empty_filters() {
-        assert_eq!(audio_filter_chain(&[None, None]), None);
-        assert_eq!(
-            audio_filter_chain(&[
-                None,
-                Some("highpass=f=500".to_owned()),
-                Some("lowpass=f=2200".to_owned()),
-            ]),
-            Some("highpass=f=500,lowpass=f=2200".to_owned())
-        );
     }
 
     #[test]

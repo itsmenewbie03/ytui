@@ -16,11 +16,16 @@ pub struct AudioStreamInfo {
     pub tracking: Option<WatchTracking>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct WatchTracking {
     pub cpn: String,
     pub playback_url: Option<String>,
     pub watchtime_url: Option<String>,
+    /// The "atr" ping real clients send a few seconds into a play. It is what
+    /// separates a play that started from a play that actually happened.
+    pub atr_url: Option<String>,
+    /// How far into the track the response schedules the atr ping.
+    pub atr_after_seconds: f64,
 }
 
 pub struct AccountIdentity {
@@ -281,10 +286,6 @@ impl YTMusic {
             client: Some("VISIONOS".to_owned()),
             ..Default::default()
         };
-        let tracking_options = GetVideoInfoOptions {
-            client: Some("YTMUSIC".to_owned()),
-            ..Default::default()
-        };
         let info_request = self
             .playback
             .get_basic_info(video_id, Some(&stream_options));
@@ -292,11 +293,7 @@ impl YTMusic {
             if !sync_history {
                 return None;
             }
-            self.yt
-                .get_basic_info(video_id, Some(&tracking_options))
-                .await
-                .ok()
-                .and_then(|info| extract_tracking(&info))
+            self.fetch_watch_tracking(video_id).await
         };
         let likes_request = self.get_like_count(video_id);
         let (info, tracking, likes) = tokio::join!(info_request, tracking_request, likes_request);
@@ -323,6 +320,40 @@ impl YTMusic {
         })
     }
 
+    /// Fetches the stats block a play needs, including the `atr` URL that the
+    /// parsed player response does not expose.
+    ///
+    /// The request deliberately asks as `YTMUSIC`/WEB_REMIX with the current
+    /// signature timestamp: without it Google answers `UNPLAYABLE` and omits
+    /// `playbackTracking` entirely, which reads as a silent "history is off".
+    async fn fetch_watch_tracking(&self, video_id: &str) -> Option<WatchTracking> {
+        let signature_timestamp = self.yt.player.decipherer.signature_timestamp;
+        let response = self
+            .yt
+            .session
+            .post_innertube_client(
+                "YTMUSIC",
+                "/player",
+                json!({
+                    "videoId": video_id,
+                    "contentCheckOk": true,
+                    "racyCheckOk": true,
+                    "playbackContext": {
+                        "contentPlaybackContext": {
+                            "html5Preference": "HTML5_PREF_WANTS",
+                            "referer": format!("{MUSIC_ORIGIN}/watch?v={video_id}"),
+                            "signatureTimestamp": signature_timestamp,
+                        }
+                    }
+                }),
+            )
+            .await
+            .ok()?;
+        let value: Value = response.json().await.ok()?;
+        let cpn = innertube_rs::utils::proto::generate_random_string(16);
+        extract_tracking_json(&value, cpn)
+    }
+
     pub async fn report_playback_start(
         &self,
         tracking: &WatchTracking,
@@ -330,16 +361,8 @@ impl YTMusic {
         let Some(url) = tracking.playback_url.as_deref() else {
             return Ok(());
         };
-        self.ping_stats(
-            url,
-            &[
-                ("cpn", tracking.cpn.clone()),
-                ("fmt", "251".to_owned()),
-                ("rtn", "0".to_owned()),
-                ("rt", "0".to_owned()),
-            ],
-        )
-        .await?;
+        self.ping_stats(url, &[("cpn", tracking.cpn.clone())])
+            .await?;
         Ok(())
     }
 
@@ -352,18 +375,22 @@ impl YTMusic {
         let Some(url) = tracking.watchtime_url.as_deref() else {
             return Ok(());
         };
-        let ts = format!("{position:.3}");
-        self.ping_stats(
-            url,
-            &[
-                ("cpn", tracking.cpn.clone()),
-                ("cmt", ts.clone()),
-                ("st", ts.clone()),
-                ("et", ts),
-                ("final", if final_ping { "1" } else { "0" }.to_owned()),
-            ],
-        )
-        .await?;
+        self.ping_stats(url, &watch_time_params(&tracking.cpn, position, final_ping))
+            .await?;
+        Ok(())
+    }
+
+    /// The third ping of a real play: fired a few seconds in, it marks the
+    /// playback as something that actually happened rather than merely started.
+    pub async fn report_playback_atr(
+        &self,
+        tracking: &WatchTracking,
+    ) -> innertube_rs::error::Result<()> {
+        let Some(url) = tracking.atr_url.as_deref() else {
+            return Ok(());
+        };
+        let url = build_atr_stats_url(url, &tracking.cpn)?;
+        self.send_stats_ping(url).await?;
         Ok(())
     }
 
@@ -374,6 +401,10 @@ impl YTMusic {
         params: &[(&str, String)],
     ) -> innertube_rs::error::Result<reqwest::Response> {
         let url = build_music_stats_url(base_url, &self.music_client_version, params)?;
+        self.send_stats_ping(url).await
+    }
+
+    async fn send_stats_ping(&self, url: String) -> innertube_rs::error::Result<reqwest::Response> {
         let mut headers = self.yt.session.build_innertube_headers();
         self.yt
             .session
@@ -386,6 +417,7 @@ impl YTMusic {
             .get(url)
             .headers(headers)
             .header("Origin", MUSIC_ORIGIN)
+            .header("X-Origin", MUSIC_ORIGIN)
             .header("Referer", format!("{MUSIC_ORIGIN}/"))
             .header("X-Youtube-Client-Name", MUSIC_CLIENT_ID)
             .header("X-Youtube-Client-Version", &self.music_client_version)
@@ -649,6 +681,21 @@ fn build_music_stats_url(
     Ok(format!("{base}?{query}"))
 }
 
+/// `atrUrl` already carries the real client's parameters and host. Unlike the
+/// playback and watchtime endpoints, it is sent as-is with only the play's
+/// nonce added.
+fn build_atr_stats_url(base_url: &str, cpn: &str) -> innertube_rs::error::Result<String> {
+    if !base_url.starts_with("https://s.youtube.com/")
+        && !base_url.starts_with("https://music.youtube.com/")
+    {
+        return Err(innertube_rs::InnertubeError::Format(
+            "Invalid YouTube Music atr stats host".to_owned(),
+        ));
+    }
+    let separator = if base_url.contains('?') { '&' } else { '?' };
+    Ok(format!("{base_url}{separator}cpn={cpn}"))
+}
+
 fn set_query_param(pairs: &mut Vec<(String, String)>, name: &str, value: String) {
     for (k, v) in &mut *pairs {
         if *k == name {
@@ -660,18 +707,59 @@ fn set_query_param(pairs: &mut Vec<(String, String)>, name: &str, value: String)
     pairs.push((name.to_owned(), value));
 }
 
-fn extract_tracking(info: &innertube_rs::VideoInfo) -> Option<WatchTracking> {
-    let tracking = info.player_response.playback_tracking.as_ref()?;
+/// The watchtime ping's parameters.
+///
+/// `st`/`et` bound the watched *segment*, not the playhead. Sending
+/// `st == et == position` describes a zero-length segment, so YouTube records
+/// the play as nothing watched: the live "now playing" entry moves on, but no
+/// history row is committed. A real client reports `[0, position]`, keeps `cmt`
+/// as the playhead, and closes the play with `final=1`.
+fn watch_time_params(cpn: &str, position: f64, final_ping: bool) -> Vec<(&'static str, String)> {
+    let position = position.max(0.0);
+    let watched_to = format!("{position:.3}");
+    let mut params = vec![
+        ("cpn", cpn.to_owned()),
+        ("st", "0".to_owned()),
+        ("et", watched_to.clone()),
+        ("cmt", watched_to),
+        (
+            "state",
+            if final_ping { "paused" } else { "playing" }.to_owned(),
+        ),
+    ];
+    if final_ping {
+        params.push(("final", "1".to_owned()));
+    }
+    params
+}
+
+/// Reads the `playbackTracking` block out of a raw `/player` response.
+///
+/// The raw response is used instead of the parsed `VideoInfo` because the
+/// parsed tracking type omits `atrUrl`, and without the atr ping YouTube treats
+/// a play as "started" rather than "watched".
+fn extract_tracking_json(value: &Value, cpn: String) -> Option<WatchTracking> {
+    let tracking = value.get("playbackTracking")?;
+    let base_url = |key: &str| {
+        tracking
+            .get(key)
+            .and_then(|entry| entry.get("baseUrl"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned)
+    };
+    // A play with no playback URL cannot register at all, so treat it as no
+    // tracking rather than handing the caller a half-usable block.
+    let playback_url = base_url("videostatsPlaybackUrl")?;
     Some(WatchTracking {
-        cpn: info.cpn.clone(),
-        playback_url: tracking
-            .videostats_playback_url
-            .as_ref()
-            .and_then(|url| url.base_url.clone()),
-        watchtime_url: tracking
-            .videostats_watchtime_url
-            .as_ref()
-            .and_then(|url| url.base_url.clone()),
+        cpn,
+        playback_url: Some(playback_url),
+        watchtime_url: base_url("videostatsWatchtimeUrl"),
+        atr_url: base_url("atrUrl"),
+        atr_after_seconds: tracking
+            .get("atrUrl")
+            .and_then(|entry| entry.get("elapsedMediaTimeSeconds"))
+            .and_then(Value::as_f64)
+            .unwrap_or(5.0),
     })
 }
 
@@ -1395,36 +1483,24 @@ mod tests {
     }
 
     #[test]
-    fn extracts_watch_tracking_from_player_response() {
-        let info = innertube_rs::VideoInfo {
-            player_response: innertube_rs::PlayerResponse {
-                playability_status: innertube_rs::PlayabilityStatus {
-                    status: "OK".to_owned(),
-                    reason: None,
-                    playable_in_embed: Some(true),
+    fn extracts_watch_tracking_from_raw_player_response() {
+        let value = json!({
+            "playbackTracking": {
+                "videostatsPlaybackUrl": {
+                    "baseUrl": "https://s.youtube.com/api/stats/playback?key=abc"
                 },
-                video_details: None,
-                streaming_data: None,
-                captions: None,
-                playback_tracking: Some(innertube_rs::models::video::PlaybackTracking {
-                    videostats_watchtime_url: Some(innertube_rs::models::video::TrackingUrl {
-                        base_url: Some(
-                            "https://s.youtube.com/api/stats/watchtime?key=abc".to_owned(),
-                        ),
-                    }),
-                    videostats_playback_url: Some(innertube_rs::models::video::TrackingUrl {
-                        base_url: Some(
-                            "https://s.youtube.com/api/stats/playback?key=abc".to_owned(),
-                        ),
-                    }),
-                }),
-            },
-            watch_next: None,
-            cpn: "cpn-1234".to_owned(),
-            po_token: None,
-        };
+                "videostatsWatchtimeUrl": {
+                    "baseUrl": "https://s.youtube.com/api/stats/watchtime?key=abc"
+                },
+                "atrUrl": {
+                    "baseUrl": "https://s.youtube.com/api/stats/atr?key=abc",
+                    "elapsedMediaTimeSeconds": 7
+                }
+            }
+        });
 
-        let tracking = extract_tracking(&info).expect("tracking should be extracted");
+        let tracking = extract_tracking_json(&value, "cpn-1234".to_owned())
+            .expect("tracking should be parsed");
         assert_eq!(tracking.cpn, "cpn-1234");
         assert_eq!(
             tracking.playback_url.as_deref(),
@@ -1434,28 +1510,99 @@ mod tests {
             tracking.watchtime_url.as_deref(),
             Some("https://s.youtube.com/api/stats/watchtime?key=abc")
         );
+        assert_eq!(
+            tracking.atr_url.as_deref(),
+            Some("https://s.youtube.com/api/stats/atr?key=abc")
+        );
+        assert_eq!(tracking.atr_after_seconds, 7.0);
+    }
+
+    #[test]
+    fn defaults_atr_delay_when_the_response_omits_it() {
+        let value = json!({
+            "playbackTracking": {
+                "videostatsPlaybackUrl": {
+                    "baseUrl": "https://s.youtube.com/api/stats/playback?key=abc"
+                }
+            }
+        });
+
+        let tracking = extract_tracking_json(&value, "cpn-1234".to_owned())
+            .expect("tracking should be parsed");
+        assert_eq!(tracking.atr_after_seconds, 5.0);
+        assert_eq!(tracking.atr_url, None);
+        assert_eq!(tracking.watchtime_url, None);
+    }
+
+    #[test]
+    fn watchtime_reports_the_whole_watched_segment() {
+        let params = watch_time_params("cpn-1234", 42.5, false);
+        let param = |name: &str| {
+            params
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.as_str())
+        };
+
+        assert_eq!(param("cpn"), Some("cpn-1234"));
+        assert_eq!(param("st"), Some("0"), "segment must start at zero");
+        assert_eq!(param("et"), Some("42.500"), "segment must end at playhead");
+        assert_eq!(param("cmt"), Some("42.500"), "playhead must be reported");
+        assert_eq!(param("state"), Some("playing"));
+        assert_eq!(param("final"), None);
+    }
+
+    #[test]
+    fn final_watchtime_closes_the_play() {
+        let params = watch_time_params("cpn-1234", 180.0, true);
+        let param = |name: &str| {
+            params
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.as_str())
+        };
+
+        assert_eq!(param("state"), Some("paused"));
+        assert_eq!(param("final"), Some("1"));
+        assert_eq!(param("et"), Some("180.000"));
+    }
+
+    #[test]
+    fn watchtime_clamps_negative_positions_to_zero() {
+        let params = watch_time_params("cpn-1234", -3.0, false);
+        let param = |name: &str| {
+            params
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value.as_str())
+        };
+
+        assert_eq!(param("st"), Some("0"));
+        assert_eq!(param("et"), Some("0.000"));
+        assert_eq!(param("cmt"), Some("0.000"));
+    }
+
+    #[test]
+    fn atr_preserves_its_host_and_existing_parameters() {
+        let url = build_atr_stats_url(
+            "https://s.youtube.com/api/stats/atr?ver=2&c=WEB_REMIX",
+            "cpn-1234",
+        )
+        .expect("atr URL should be valid");
+
+        assert_eq!(
+            url,
+            "https://s.youtube.com/api/stats/atr?ver=2&c=WEB_REMIX&cpn=cpn-1234"
+        );
     }
 
     #[test]
     fn returns_none_when_player_response_lacks_tracking() {
-        let info = innertube_rs::VideoInfo {
-            player_response: innertube_rs::PlayerResponse {
-                playability_status: innertube_rs::PlayabilityStatus {
-                    status: "OK".to_owned(),
-                    reason: None,
-                    playable_in_embed: Some(true),
-                },
-                video_details: None,
-                streaming_data: None,
-                captions: None,
-                playback_tracking: None,
-            },
-            watch_next: None,
-            cpn: "cpn-1234".to_owned(),
-            po_token: None,
-        };
+        let value = json!({
+            "playabilityStatus": { "status": "UNPLAYABLE", "reason": "Video unavailable" }
+        });
 
-        assert_eq!(extract_tracking(&info), None);
+        assert_eq!(extract_tracking_json(&value, "cpn-1234".to_owned()), None);
     }
 
     #[test]

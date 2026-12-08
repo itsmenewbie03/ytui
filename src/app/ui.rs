@@ -4,6 +4,7 @@ use super::{
 use crate::app::model::{Focus, NotificationMode, PlaybackStatus, Screen};
 use crate::config::{MiniPlayerLayout, SponsorBlockCategory};
 use crate::lyrics::{LyricLine, Lyrics, LyricsTiming};
+use crate::mix::MixKind;
 use crate::soundproof::{ArtistAssessment, ArtistStatus, LiveState, status_label};
 use ratatui::{
     Frame,
@@ -18,6 +19,10 @@ use unicode_segmentation::UnicodeSegmentation;
 
 const COMPACT_MINI_PLAYER_WIDTH: u16 = 100;
 const MINIMAL_MINI_PLAYER_WIDTH: u16 = 56;
+/// The rich settings page stacks appearance, account and every playback toggle,
+/// so below this height the playback section is rendered as a scrolling list
+/// instead of being clipped.
+const FULL_SETTINGS_MIN_HEIGHT: u16 = 46;
 const INSTRUMENTAL_GAP_MS: u64 = 7_000;
 const INTERLUDE_START_DELAY_MS: u64 = 310;
 const INTERLUDE_END_LEAD_MS: u64 = 660;
@@ -236,7 +241,7 @@ impl App {
             container_inner.width.saturating_sub(margin * 2),
             container_inner.height,
         );
-        if inner.height < 24 && self.settings_row >= 2 {
+        if inner.height < FULL_SETTINGS_MIN_HEIGHT && self.settings_row >= 2 {
             self.render_compact_playback_settings(frame, inner, accent, is_focused);
             return;
         }
@@ -412,12 +417,16 @@ impl App {
         if playback_header_y >= inner.bottom() {
             return;
         }
-        let playback_focused = is_focused && matches!(self.settings_row, 2..=6);
+        let playback_focused = is_focused && matches!(self.settings_row, 2..=10);
         let sponsorblock_focused = is_focused && self.settings_row == 2;
         let watch_history_focused = is_focused && self.settings_row == 3;
         let mini_player_focused = is_focused && self.settings_row == 4;
         let soundproof_enabled_focused = is_focused && self.settings_row == 5;
         let soundproof_skip_focused = is_focused && self.settings_row == 6;
+        let automix_enabled_focused = is_focused && self.settings_row == 7;
+        let automix_bars_focused = is_focused && self.settings_row == 8;
+        let automix_bass_focused = is_focused && self.settings_row == 9;
+        let automix_vocal_focused = is_focused && self.settings_row == 10;
         let playback_header = "PLAYBACK ";
         let playback_rule =
             "─".repeat(usize::from(inner.width).saturating_sub(playback_header.chars().count()));
@@ -622,6 +631,143 @@ impl App {
             "Uses dump data only (daily freshness). [←] [→] [Enter] toggle",
             Style::default().fg(Color::DarkGray),
         ));
+
+        let automix_status = if !self.config.automix.enabled {
+            "Off · beat-matched DJ transitions between queued tracks".to_owned()
+        } else if let Some(transition) = &self.mix.transition {
+            format!(
+                "Mixing {:.0} → {:.0} BPM",
+                transition.plan.outgoing_bpm,
+                transition.plan.incoming_bpm_after_match()
+            )
+        } else if self.mix.plan.is_some() {
+            "Enabled · next transition is planned".to_owned()
+        } else {
+            "Enabled · analysing the queue".to_owned()
+        };
+        playback_lines.push(Line::from(vec![
+            Span::styled(
+                if self.config.automix.enabled {
+                    "● "
+                } else {
+                    "○ "
+                },
+                Style::default().fg(if automix_enabled_focused {
+                    accent
+                } else {
+                    Color::DarkGray
+                }),
+            ),
+            Span::styled(
+                "Automix (beat-matched transitions)",
+                Style::default()
+                    .fg(if automix_enabled_focused {
+                        Color::White
+                    } else {
+                        Color::Gray
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        playback_lines.push(Line::styled(
+            format!("{automix_status}. [←] [→] [Enter] toggle"),
+            Style::default().fg(Color::DarkGray),
+        ));
+        playback_lines.push(Line::from(vec![
+            Span::styled(
+                "◆ ",
+                Style::default().fg(if automix_bars_focused {
+                    accent
+                } else {
+                    Color::DarkGray
+                }),
+            ),
+            Span::styled(
+                format!("Blend length: {} bars", self.config.automix.blend_bars),
+                Style::default()
+                    .fg(if automix_bars_focused {
+                        Color::White
+                    } else {
+                        Color::Gray
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        playback_lines.push(Line::styled(
+            "Phrase-aligned overlap. [←] [→] [Enter] cycle 4/8/16/32",
+            Style::default().fg(Color::DarkGray),
+        ));
+        playback_lines.push(Line::from(vec![
+            Span::styled(
+                if self.config.automix.bass_swap {
+                    "● "
+                } else {
+                    "○ "
+                },
+                Style::default().fg(if automix_bass_focused {
+                    accent
+                } else {
+                    Color::DarkGray
+                }),
+            ),
+            Span::styled(
+                "Bass swap during the mix",
+                Style::default()
+                    .fg(if automix_bass_focused {
+                        Color::White
+                    } else {
+                        Color::Gray
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        playback_lines.push(Line::styled(
+            "Moves the low end to the incoming track. [←] [→] [Enter] toggle",
+            Style::default().fg(Color::DarkGray),
+        ));
+        let vocal_status = if !self.config.automix.vocal_separation {
+            "Off · transitions never filter for vocals".to_owned()
+        } else if let Some(plan) = self.mix.plan.as_ref().or_else(|| {
+            self.mix
+                .transition
+                .as_ref()
+                .map(|transition| &transition.plan)
+        }) {
+            format!(
+                "{:.0}% of this blend has both tracks singing",
+                plan.vocal_overlap * 100.0
+            )
+        } else {
+            "On · measured when the next track is analysed".to_owned()
+        };
+        playback_lines.push(Line::from(vec![
+            Span::styled(
+                if self.config.automix.vocal_separation {
+                    "● "
+                } else {
+                    "○ "
+                },
+                Style::default().fg(if automix_vocal_focused {
+                    accent
+                } else {
+                    Color::DarkGray
+                }),
+            ),
+            Span::styled(
+                "Separate overlapping vocals",
+                Style::default()
+                    .fg(if automix_vocal_focused {
+                        Color::White
+                    } else {
+                        Color::Gray
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        playback_lines.push(Line::styled(
+            format!("{vocal_status}. [←] [→] [Enter] toggle"),
+            Style::default().fg(Color::DarkGray),
+        ));
         frame.render_widget(
             Paragraph::new(playback_lines).wrap(Wrap { trim: true }),
             playback_inner,
@@ -696,6 +842,43 @@ impl App {
                 .to_owned(),
                 "Auto-skip AI artists".to_owned(),
                 "Skip flagged artists using dump data. [←] [→] [Enter] toggle".to_owned(),
+            ),
+            (
+                if self.config.automix.enabled {
+                    "●"
+                } else {
+                    "○"
+                }
+                .to_owned(),
+                "Automix".to_owned(),
+                "Beat-matched DJ transitions between queued tracks. [←] [→] [Enter] toggle"
+                    .to_owned(),
+            ),
+            (
+                "◆".to_owned(),
+                format!("Blend length: {} bars", self.config.automix.blend_bars),
+                "Phrase-aligned overlap. [←] [→] [Enter] cycle 4/8/16/32".to_owned(),
+            ),
+            (
+                if self.config.automix.bass_swap {
+                    "●"
+                } else {
+                    "○"
+                }
+                .to_owned(),
+                "Bass swap during the mix".to_owned(),
+                "Moves the low end to the incoming track. [←] [→] [Enter] toggle".to_owned(),
+            ),
+            (
+                if self.config.automix.vocal_separation {
+                    "●"
+                } else {
+                    "○"
+                }
+                .to_owned(),
+                "Separate overlapping vocals".to_owned(),
+                "Filter a vocal clash instead of stacking both leads. [←] [→] [Enter] toggle"
+                    .to_owned(),
             ),
         ];
         let items = rows.into_iter().map(|(marker, label, detail)| {
@@ -840,6 +1023,9 @@ impl App {
                 if let Some(verdict) = self.soundproof_now_playing_label() {
                     info_lines.push(Line::styled(verdict, strip_style.fg(Color::DarkGray)));
                 }
+                if let Some(mix) = self.mix_now_playing_label() {
+                    info_lines.push(Line::styled(mix, strip_style.fg(Color::DarkGray)));
+                }
                 frame.render_widget(Paragraph::new(info_lines), track_area);
                 let progress_row = Rect::new(
                     time_area.x,
@@ -909,6 +1095,12 @@ impl App {
                 if let Some(verdict) = self.soundproof_now_playing_label() {
                     spans.push(Span::styled(
                         format!("  ·  {verdict}"),
+                        strip_style.fg(Color::DarkGray),
+                    ));
+                }
+                if let Some(mix) = self.mix_now_playing_label() {
+                    spans.push(Span::styled(
+                        format!("  ·  {mix}"),
                         strip_style.fg(Color::DarkGray),
                     ));
                 }
@@ -1117,6 +1309,10 @@ impl App {
         if let Some(verdict) = self.soundproof_now_playing_label() {
             detail.push_str("   ");
             detail.push_str(&verdict);
+        }
+        if let Some(mix) = self.mix_now_playing_label() {
+            detail.push_str("   ");
+            detail.push_str(&mix);
         }
         frame.render_widget(
             Paragraph::new(detail).style(Style::default().fg(Color::DarkGray)),
@@ -1338,6 +1534,34 @@ impl App {
             &self.soundproof_assessment,
             self.soundproof_state.loading && self.soundproof_state.directory.is_none(),
         ))
+    }
+
+    fn mix_now_playing_label(&self) -> Option<String> {
+        if !self.config.automix.enabled {
+            return None;
+        }
+        if let Some(transition) = &self.mix.transition {
+            let bpms = format!(
+                "{:.0}→{:.0} BPM",
+                transition.plan.outgoing_bpm,
+                transition.plan.incoming_bpm_after_match()
+            );
+            return Some(match transition.plan.kind {
+                MixKind::Beatmatched => {
+                    format!("MIX {} bars · {bpms}", transition.plan.bars)
+                }
+                MixKind::DjFilter => format!("MIX filter handoff · {bpms}"),
+                MixKind::Crossfade => format!("MIX crossfade · {bpms}"),
+            });
+        }
+        let track = self.playback.track.as_ref()?;
+        let analysis = self.mix.analysis(&track.video_id)?;
+        let mut label = format!("{:.0} BPM", analysis.bpm);
+        if let Some(key) = analysis.key_label() {
+            label.push_str(" · ");
+            label.push_str(&key);
+        }
+        Some(label)
     }
 
     fn soundproof_vote_line(&self) -> Option<Line<'static>> {

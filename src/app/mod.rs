@@ -9,7 +9,13 @@ use self::model::{
 use self::mpris::{MprisCommand, MprisService, MprisSnapshot};
 use crate::config::{Config, Credentials, MiniPlayerLayout, SponsorBlockCategory};
 use crate::lyrics::{Lyrics, LyricsClient, LyricsFetchError, LyricsTrack};
-use crate::player::{MpvPlayer, PlayerEvent, copy_to_clipboard};
+use crate::mix::{
+    MixKind, MixState, PreparedTrack, TempoRamp, TrackAnalysis, Transition, analyze_url_async,
+    audio_filter_chain, bass_swap_high_pass, blend_filters, blend_gains, equal_power_gains,
+    filter_transition_filters, filter_transition_gains, high_pass_filter, low_pass_filter,
+    plan_transition, prepare_track,
+};
+use crate::player::{MpvPlayer, PlayerEvent, StartOptions, copy_to_clipboard};
 use crate::scraper::ytmusic::{
     AccountIdentity, AudioStreamInfo, PlaylistPlayback, UpNextQueue, YTMusic, YTMusicHomeFeed,
     YTMusicSearchResults,
@@ -18,6 +24,7 @@ use crate::soundproof::{
     AiDetectionPolicy, ArtistAssessment, ArtistStatus, LiveState, SoundProofLive, SoundProofLoader,
     SoundProofState, VoteSide, VoteTarget,
 };
+use crate::spectrum::{SPECTRUM_BANDS, SpectrumCapture};
 use crate::sponsorblock::{Segment, SponsorBlockClient, skip_target};
 use color_eyre::eyre::{Context, Result};
 use crossterm::{
@@ -26,7 +33,7 @@ use crossterm::{
 };
 use ratatui::{DefaultTerminal, style::Color, widgets::ListState};
 use std::{
-    sync::mpsc::{self, Receiver, TryRecvError},
+    sync::mpsc::{self, Receiver, Sender, TryRecvError},
     time::{Duration, Instant},
 };
 use tokio::runtime::Runtime;
@@ -45,7 +52,11 @@ const SETTINGS_WATCH_HISTORY_ROW: usize = 3;
 const SETTINGS_MINI_PLAYER_ROW: usize = 4;
 const SETTINGS_SOUNDPROOF_ENABLED_ROW: usize = 5;
 const SETTINGS_SOUNDPROOF_SKIP_ROW: usize = 6;
-const SETTINGS_ROW_MAX: usize = SETTINGS_SOUNDPROOF_SKIP_ROW;
+const SETTINGS_AUTOMIX_ENABLED_ROW: usize = 7;
+const SETTINGS_AUTOMIX_BARS_ROW: usize = 8;
+const SETTINGS_AUTOMIX_BASS_ROW: usize = 9;
+const SETTINGS_AUTOMIX_VOCAL_ROW: usize = 10;
+const SETTINGS_ROW_MAX: usize = SETTINGS_AUTOMIX_VOCAL_ROW;
 const ACCENT_COLORS: [AccentColor; 14] = [
     AccentColor::new("Rosewater", 0xf5, 0xe0, 0xdc),
     AccentColor::new("Flamingo", 0xf2, 0xcd, 0xcd),
@@ -111,6 +122,17 @@ struct AutoSkipAttempt {
     started_at: Instant,
 }
 
+enum MixMessage {
+    Analyzed {
+        video_id: String,
+        result: Result<TrackAnalysis, String>,
+    },
+    Prepared {
+        video_id: String,
+        result: Result<PreparedTrack, String>,
+    },
+}
+
 #[derive(Clone, Copy)]
 enum UpNextLoadMode {
     Replace,
@@ -153,6 +175,7 @@ pub fn run() -> Result<()> {
     execute!(std::io::stdout(), EnableBracketedPaste)?;
     let run_result = ratatui::run(|terminal| app.run(terminal));
     let paste_result = execute!(std::io::stdout(), DisableBracketedPaste);
+    app.shutdown();
     run_result?;
     paste_result?;
     Ok(())
@@ -176,7 +199,7 @@ struct App {
     player_tab: usize,
     mpris: MprisService,
     last_mpris_snapshot: Option<MprisSnapshot>,
-    runtime: Runtime,
+    runtime: Option<Runtime>,
     config: Config,
     ytmusic: Option<YTMusic>,
     init_receiver: Option<Receiver<InitRequestResult>>,
@@ -226,6 +249,13 @@ struct App {
     sponsorblock_segments: Vec<Segment>,
     pending_auto_skip: Option<AutoSkipAttempt>,
     recent_auto_skip: Option<AutoSkipAttempt>,
+    _spectrum: Option<SpectrumCapture>,
+    spectrum_events: Option<Receiver<[f32; SPECTRUM_BANDS]>>,
+    mix_player: Option<MpvPlayer>,
+    mix_tx: Sender<MixMessage>,
+    mix_rx: Receiver<MixMessage>,
+    mix: MixState,
+    pending_soundproof_auto_skip: bool,
     soundproof_loader: SoundProofLoader,
     soundproof_state: SoundProofState,
     soundproof_assessment: ArtistAssessment,
@@ -295,6 +325,11 @@ impl App {
         settings_state.select(Some(accent_index.unwrap_or(DEFAULT_ACCENT)));
         let mut sponsorblock_state = ListState::default();
         sponsorblock_state.select(Some(0));
+        let (spectrum, spectrum_events) = match SpectrumCapture::start() {
+            Ok((capture, events)) => (Some(capture), Some(events)),
+            Err(_) => (None, None),
+        };
+        let (mix_tx, mix_rx) = mpsc::channel();
 
         Self {
             nav,
@@ -303,7 +338,7 @@ impl App {
             player_tab: 0,
             mpris,
             last_mpris_snapshot: None,
-            runtime,
+            runtime: Some(runtime),
             config,
             ytmusic: None,
             init_receiver: Some(init_receiver),
@@ -354,6 +389,13 @@ impl App {
             sponsorblock_segments: Vec::new(),
             pending_auto_skip: None,
             recent_auto_skip: None,
+            _spectrum: spectrum,
+            spectrum_events,
+            mix_player: None,
+            mix_tx,
+            mix_rx,
+            mix: MixState::default(),
+            pending_soundproof_auto_skip: false,
             soundproof_loader: SoundProofLoader::new(),
             soundproof_state: SoundProofState::default(),
             soundproof_assessment: ArtistAssessment::unavailable(),
@@ -361,6 +403,26 @@ impl App {
             soundproof_live: SoundProofLive::new(),
             animation_started: Instant::now(),
             last_watch_report: None,
+        }
+    }
+
+    fn runtime(&self) -> &Runtime {
+        self.runtime
+            .as_ref()
+            .expect("the async runtime is available while the app is running")
+    }
+
+    /// Stops audio and lets the process exit without waiting on track analysis.
+    fn shutdown(&mut self) {
+        // Drop the mpv decks first so playback stops immediately.
+        self.player = None;
+        self.mix_player = None;
+        // Analysis runs on Tokio's blocking pool and can take minutes. Runtime
+        // teardown would normally wait for it, holding the process open (and the
+        // mpv decks alive), so detach the work and return promptly. Any remaining
+        // background threads are reaped when the process exits.
+        if let Some(runtime) = self.runtime.take() {
+            runtime.shutdown_timeout(Duration::from_millis(250));
         }
     }
 
@@ -377,6 +439,7 @@ impl App {
             self.poll_playlist();
             self.poll_up_next();
             self.poll_player_events();
+            self.poll_mix();
             self.expire_auto_skip_attempt();
             self.poll_watch_report();
             if self.poll_mpris_commands() {
@@ -558,6 +621,14 @@ impl App {
                                 self.toggle_soundproof_enabled();
                             } else if self.settings_row == SETTINGS_SOUNDPROOF_SKIP_ROW {
                                 self.toggle_soundproof_auto_skip();
+                            } else if self.settings_row == SETTINGS_AUTOMIX_ENABLED_ROW {
+                                self.toggle_automix();
+                            } else if self.settings_row == SETTINGS_AUTOMIX_BARS_ROW {
+                                self.cycle_automix_bars();
+                            } else if self.settings_row == SETTINGS_AUTOMIX_BASS_ROW {
+                                self.toggle_automix_bass_swap();
+                            } else if self.settings_row == SETTINGS_AUTOMIX_VOCAL_ROW {
+                                self.toggle_automix_vocal_separation();
                             } else {
                                 self.focus = Focus::Nav;
                             }
@@ -608,6 +679,30 @@ impl App {
                                 && self.settings_row == SETTINGS_SOUNDPROOF_SKIP_ROW =>
                         {
                             self.toggle_soundproof_auto_skip();
+                        }
+                        KeyCode::Right | KeyCode::Char('l')
+                            if self.is_settings()
+                                && self.settings_row == SETTINGS_AUTOMIX_ENABLED_ROW =>
+                        {
+                            self.toggle_automix();
+                        }
+                        KeyCode::Right | KeyCode::Char('l')
+                            if self.is_settings()
+                                && self.settings_row == SETTINGS_AUTOMIX_BARS_ROW =>
+                        {
+                            self.cycle_automix_bars();
+                        }
+                        KeyCode::Right | KeyCode::Char('l')
+                            if self.is_settings()
+                                && self.settings_row == SETTINGS_AUTOMIX_BASS_ROW =>
+                        {
+                            self.toggle_automix_bass_swap();
+                        }
+                        KeyCode::Right | KeyCode::Char('l')
+                            if self.is_settings()
+                                && self.settings_row == SETTINGS_AUTOMIX_VOCAL_ROW =>
+                        {
+                            self.toggle_automix_vocal_separation();
                         }
                         KeyCode::Left | KeyCode::Char('h') => self.focus = Focus::Nav,
                         KeyCode::Up | KeyCode::Char('k') if self.is_home_list() => {
@@ -661,6 +756,30 @@ impl App {
                         }
                         KeyCode::Enter
                             if self.is_settings()
+                                && self.settings_row == SETTINGS_AUTOMIX_ENABLED_ROW =>
+                        {
+                            self.toggle_automix();
+                        }
+                        KeyCode::Enter
+                            if self.is_settings()
+                                && self.settings_row == SETTINGS_AUTOMIX_BARS_ROW =>
+                        {
+                            self.cycle_automix_bars();
+                        }
+                        KeyCode::Enter
+                            if self.is_settings()
+                                && self.settings_row == SETTINGS_AUTOMIX_BASS_ROW =>
+                        {
+                            self.toggle_automix_bass_swap();
+                        }
+                        KeyCode::Enter
+                            if self.is_settings()
+                                && self.settings_row == SETTINGS_AUTOMIX_VOCAL_ROW =>
+                        {
+                            self.toggle_automix_vocal_separation();
+                        }
+                        KeyCode::Enter
+                            if self.is_settings()
                                 && self.settings_row == SETTINGS_SPONSORBLOCK_ROW =>
                         {
                             self.settings_page = SettingsPage::SponsorBlock;
@@ -704,7 +823,7 @@ impl App {
             return;
         };
         let (sender, receiver) = mpsc::channel();
-        self.runtime.spawn(async move {
+        self.runtime().spawn(async move {
             let _ = sender.send(ytmusic.search(&query).await);
         });
         self.search_editing = false;
@@ -840,7 +959,7 @@ impl App {
     fn activate_client(&mut self, ytmusic: YTMusic) {
         let home_client = ytmusic.clone();
         let (sender, receiver) = mpsc::channel();
-        self.runtime.spawn(async move {
+        self.runtime().spawn(async move {
             let _ = sender.send(home_client.get_home().await);
         });
         self.ytmusic = Some(ytmusic);
@@ -858,7 +977,7 @@ impl App {
     fn start_initialization(&mut self, cookie: Option<String>) {
         let has_cookie = cookie.is_some();
         let (sender, receiver) = mpsc::channel();
-        self.runtime.spawn(async move {
+        self.runtime().spawn(async move {
             let _ = sender.send(initialize_client(cookie).await);
         });
         self.ytmusic = None;
@@ -913,6 +1032,7 @@ impl App {
         match receiver.try_recv() {
             Ok(Ok(stream)) => {
                 self.play_receiver = None;
+                self.cancel_mix();
                 self.player = None;
                 self.playback.stream_url = Some(stream.url.clone());
                 self.playback.watch_tracking = stream.tracking.clone();
@@ -939,6 +1059,7 @@ impl App {
                             PlaybackStatus::Loading
                         };
                         self.pause_on_load = false;
+                        self.begin_mix_session();
                     }
                     Err(error) => self.playback_error(format!("Could not start mpv: {error}")),
                 }
@@ -1082,6 +1203,7 @@ impl App {
                 self.playback.queue_error = None;
                 if matches!(self.up_next_mode, UpNextLoadMode::Append) {
                     append_automix(&mut self.playback.queue, queue);
+                    self.refresh_mix_after_queue_update();
                     self.maybe_soundproof_skip();
                     return;
                 }
@@ -1130,6 +1252,7 @@ impl App {
                 }
                 self.up_next_state.select(self.playback.queue_index);
                 self.up_next_move = false;
+                self.refresh_mix_after_queue_update();
                 self.maybe_soundproof_skip();
             }
             Ok(Err(error)) => {
@@ -1205,9 +1328,9 @@ impl App {
             }
         }
         while let Some(spectrum) = self
-            .player
+            .spectrum_events
             .as_ref()
-            .and_then(|player| player.try_recv_spectrum().ok())
+            .and_then(|events| events.try_recv().ok())
         {
             self.playback.spectrum = spectrum;
         }
@@ -1377,6 +1500,62 @@ impl App {
         self.notification = Some(Notification::info("SoundProof", message));
     }
 
+    fn toggle_automix(&mut self) {
+        self.config.automix.enabled = !self.config.automix.enabled;
+        if let Err(error) = self.config.save() {
+            self.notification = Some(Notification::warning("Config not saved", error));
+        }
+        if self.config.automix.enabled {
+            self.begin_mix_session();
+            self.notification = Some(Notification::info(
+                "Automix",
+                "Beat-matched transitions enabled.",
+            ));
+        } else {
+            self.cancel_mix();
+            self.notification = Some(Notification::info("Automix", "Transitions disabled."));
+        }
+    }
+
+    fn cycle_automix_bars(&mut self) {
+        self.config.automix.cycle_blend_bars();
+        if let Err(error) = self.config.save() {
+            self.notification = Some(Notification::warning("Config not saved", error));
+        }
+        self.notification = Some(Notification::info(
+            "Automix",
+            format!("Blend length: {} bars.", self.config.automix.blend_bars),
+        ));
+        self.mix.plan = None;
+        self.maybe_plan_mix();
+    }
+
+    fn toggle_automix_bass_swap(&mut self) {
+        self.config.automix.bass_swap = !self.config.automix.bass_swap;
+        if let Err(error) = self.config.save() {
+            self.notification = Some(Notification::warning("Config not saved", error));
+        }
+        let message = if self.config.automix.bass_swap {
+            "Bass swap enabled."
+        } else {
+            "Bass swap disabled."
+        };
+        self.notification = Some(Notification::info("Automix", message));
+    }
+
+    fn toggle_automix_vocal_separation(&mut self) {
+        self.config.automix.vocal_separation = !self.config.automix.vocal_separation;
+        if let Err(error) = self.config.save() {
+            self.notification = Some(Notification::warning("Config not saved", error));
+        }
+        let message = if self.config.automix.vocal_separation {
+            "Vocal separation enabled."
+        } else {
+            "Vocal separation disabled."
+        };
+        self.notification = Some(Notification::info("Automix", message));
+    }
+
     fn soundproof_policy(&self) -> AiDetectionPolicy {
         AiDetectionPolicy {
             minimum_ai_percent: self.config.soundproof.min_ai_percent,
@@ -1389,10 +1568,14 @@ impl App {
             return;
         }
         let had_directory = self.soundproof_state.directory.is_some();
+        let runtime = self
+            .runtime
+            .as_ref()
+            .expect("the async runtime is available while the app is running");
         self.soundproof_loader
-            .request(&self.runtime, &mut self.soundproof_state);
+            .request(runtime, &mut self.soundproof_state);
         self.soundproof_loader.poll(&mut self.soundproof_state);
-        self.soundproof_live.poll(&self.runtime);
+        self.soundproof_live.poll(runtime);
         self.apply_soundproof_overrides();
         if let Some(error) = self.soundproof_live.take_error() {
             self.notification = Some(Notification::warning("SoundProof", error));
@@ -1419,7 +1602,12 @@ impl App {
         let Some(target) = self.soundproof_vote_target() else {
             return;
         };
-        self.soundproof_live.load_status(&self.runtime, target);
+        self.soundproof_live.load_status(
+            self.runtime
+                .as_ref()
+                .expect("the async runtime is available while the app is running"),
+            target,
+        );
     }
 
     fn reload_soundproof_live_status(&mut self) {
@@ -1429,7 +1617,12 @@ impl App {
         let Some(target) = self.soundproof_vote_target() else {
             return;
         };
-        self.soundproof_live.reload_status(&self.runtime, target);
+        self.soundproof_live.reload_status(
+            self.runtime
+                .as_ref()
+                .expect("the async runtime is available while the app is running"),
+            target,
+        );
         self.notification = Some(Notification::info(
             "SoundProof",
             "Refreshing artist votes...",
@@ -1464,7 +1657,11 @@ impl App {
             ));
             return;
         }
-        if !self.soundproof_live.vote(&self.runtime, side) {
+        let runtime = self
+            .runtime
+            .as_ref()
+            .expect("the async runtime is available while the app is running");
+        if !self.soundproof_live.vote(runtime, side) {
             return;
         }
         self.notification = Some(Notification::info(
@@ -1636,7 +1833,7 @@ impl App {
         };
         let cookie = credentials.cookie().to_owned();
         let (sender, receiver) = mpsc::channel();
-        self.runtime.spawn(async move {
+        self.runtime().spawn(async move {
             let result = async {
                 let ytmusic = YTMusic::new(Some(cookie)).await?;
                 let identity = ytmusic.account_identity().await?;
@@ -1788,7 +1985,7 @@ impl App {
             return;
         };
         let (sender, receiver) = mpsc::channel();
-        self.runtime.spawn(async move {
+        self.runtime().spawn(async move {
             let _ = sender.send(ytmusic.get_playlist(&playlist_id).await);
         });
         self.up_next_receiver = None;
@@ -1813,6 +2010,7 @@ impl App {
         self.playlist_receiver = None;
         self.up_next_move = false;
         self.send_final_watch_report();
+        self.cancel_mix();
         self.player = None;
         self.pause_on_load = start_paused;
         self.pending_pause = None;
@@ -1825,7 +2023,7 @@ impl App {
         let sync_history = self.config.watch_history && self.account_identity.is_some();
         let (sender, receiver) = mpsc::channel();
         let stream_video_id = video_id.clone();
-        self.runtime.spawn(async move {
+        self.runtime().spawn(async move {
             let result = ytmusic
                 .get_audio_stream(&stream_video_id, sync_history)
                 .await;
@@ -1863,7 +2061,7 @@ impl App {
             return;
         };
         let (sender, receiver) = mpsc::channel();
-        self.runtime.spawn(async move {
+        self.runtime().spawn(async move {
             let _ = sender.send(
                 queue_client
                     .get_up_next(&video_id, playlist_id.as_deref())
@@ -1896,7 +2094,7 @@ impl App {
             video_id: Some(video_id.clone()),
         };
         let (sender, receiver) = mpsc::channel();
-        self.runtime.spawn(async move {
+        self.runtime().spawn(async move {
             let result = client.fetch(lyrics_track).await;
             let _ = sender.send((video_id, result));
         });
@@ -1926,22 +2124,52 @@ impl App {
         let Some(player) = self.player.as_mut() else {
             return;
         };
+        let paused_secondary = self
+            .mix_player
+            .as_mut()
+            .map(|secondary| secondary.set_paused(true).is_ok())
+            .unwrap_or(true);
         if let Err(error) = player.set_paused(true) {
             self.playback_error(format!("Could not pause: {error}"));
         } else {
             self.pending_pause = Some(true);
             self.playback.status = PlaybackStatus::Paused;
+            if let Some(transition) = &mut self.mix.transition {
+                transition.pause();
+            }
+            if let Some(ramp) = &mut self.mix.tempo_ramp {
+                ramp.pause();
+            }
+            if !paused_secondary {
+                self.append_playback_diagnostic(
+                    "Could not pause the second Automix deck.".to_owned(),
+                );
+            }
         }
     }
 
     fn play(&mut self) {
         if matches!(self.playback.status, PlaybackStatus::Paused) {
+            let resume_secondary = self
+                .mix
+                .transition
+                .as_ref()
+                .is_some_and(Transition::is_started);
             let Some(player) = self.player.as_mut() else {
                 return;
             };
             if let Err(error) = player.set_paused(false) {
                 self.playback_error(format!("Could not resume: {error}"));
             } else {
+                if resume_secondary && let Some(secondary) = self.mix_player.as_mut() {
+                    let _ = secondary.set_paused(false);
+                }
+                if let Some(transition) = &mut self.mix.transition {
+                    transition.resume();
+                }
+                if let Some(ramp) = &mut self.mix.tempo_ramp {
+                    ramp.resume();
+                }
                 self.pending_pause = Some(false);
                 self.playback.status = PlaybackStatus::Playing;
             }
@@ -1966,6 +2194,7 @@ impl App {
 
     fn stop_playback(&mut self) {
         self.send_final_watch_report();
+        self.cancel_mix();
         self.playback.watch_tracking = None;
         self.play_receiver = None;
         self.pause_on_load = false;
@@ -1978,6 +2207,7 @@ impl App {
 
     fn seek(&mut self, seconds: f64) {
         self.pending_auto_skip = None;
+        self.abort_mix_for_seek();
         let Some(player) = self.player.as_mut() else {
             return;
         };
@@ -1988,6 +2218,7 @@ impl App {
 
     fn seek_absolute(&mut self, seconds: f64) {
         self.pending_auto_skip = None;
+        self.abort_mix_for_seek();
         let Some(player) = self.player.as_mut() else {
             return;
         };
@@ -2034,7 +2265,7 @@ impl App {
         let request_video_id = video_id.clone();
         let request_categories = categories.clone();
         let (sender, receiver) = mpsc::channel();
-        self.runtime.spawn(async move {
+        self.runtime().spawn(async move {
             let result = client
                 .fetch_segments(&request_video_id, &request_categories)
                 .await;
@@ -2111,6 +2342,693 @@ impl App {
         }
     }
 
+    /// Starts tracking analysis for the current track and prepares the next one.
+    fn begin_mix_session(&mut self) {
+        self.cancel_mix();
+        if !self.config.automix.enabled {
+            return;
+        }
+        let Some(current) = self.playback.track.clone() else {
+            return;
+        };
+        let Some(index) = self.playback.queue_index else {
+            return;
+        };
+        let mut keep = vec![current.video_id.clone()];
+        if let Some(next) = self.playback.queue.get(index + 1) {
+            keep.push(next.video_id.clone());
+        }
+        self.mix.retain_tracks(&keep);
+
+        if self.mix.analysis(&current.video_id).is_none()
+            && let Some(url) = self.playback.stream_url.clone()
+        {
+            self.spawn_analysis(current.video_id.clone(), url);
+        }
+        self.prepare_next_track(index);
+        self.maybe_plan_mix();
+    }
+
+    /// Queue discovery can finish after the active track has already started.
+    /// Arm the newly available successor without resetting analysis or an
+    /// in-progress transition.
+    fn refresh_mix_after_queue_update(&mut self) {
+        if !self.config.automix.enabled || self.mix.transition.is_some() {
+            return;
+        }
+        let Some(index) = self.playback.queue_index else {
+            return;
+        };
+        self.prepare_next_track(index);
+        self.maybe_plan_mix();
+    }
+
+    fn spawn_analysis(&mut self, video_id: String, url: String) {
+        if !self.mix.mark_pending(video_id.clone()) {
+            return;
+        }
+        let sender = self.mix_tx.clone();
+        self.runtime().spawn(async move {
+            let result = analyze_url_async(url).await;
+            let _ = sender.send(MixMessage::Analyzed { video_id, result });
+        });
+    }
+
+    fn prepare_next_track(&mut self, index: usize) {
+        if !self.config.automix.enabled {
+            return;
+        }
+        let Some(next) = self.playback.queue.get(index + 1).cloned() else {
+            return;
+        };
+        if self.mix.prepared_track(&next.video_id).is_some() {
+            return;
+        }
+        if !self.mix.mark_pending(next.video_id.clone()) {
+            return;
+        }
+        let Some(ytmusic) = self.ytmusic.clone() else {
+            return;
+        };
+        let sender = self.mix_tx.clone();
+        let video_id = next.video_id.clone();
+        let sync_history = self.config.watch_history && self.account_identity.is_some();
+        self.runtime().spawn(async move {
+            let result = prepare_track(ytmusic, video_id.clone(), sync_history).await;
+            let _ = sender.send(MixMessage::Prepared { video_id, result });
+        });
+    }
+
+    fn maybe_plan_mix(&mut self) {
+        if !self.config.automix.enabled || self.mix.transition.is_some() {
+            return;
+        }
+        let Some(index) = self.playback.queue_index else {
+            return;
+        };
+        let Some(current) = self.playback.track.clone() else {
+            return;
+        };
+        let Some(next) = self.playback.queue.get(index + 1).cloned() else {
+            self.mix.plan = None;
+            return;
+        };
+        if self.mix.plan.as_ref().is_some_and(|plan| {
+            plan.outgoing_video_id == current.video_id && plan.incoming_video_id == next.video_id
+        }) {
+            return;
+        }
+        if self
+            .mix
+            .failed_plans
+            .contains(&(current.video_id.clone(), next.video_id.clone()))
+        {
+            self.mix.plan = None;
+            return;
+        }
+        let Some(outgoing) = self.mix.analysis(&current.video_id) else {
+            return;
+        };
+        let Some(incoming) = self.mix.prepared_track(&next.video_id) else {
+            return;
+        };
+        let duration = self.playback.duration.max(outgoing.duration).max(1.0);
+        self.mix.plan = plan_transition(
+            &current.video_id,
+            &outgoing,
+            duration,
+            &next.video_id,
+            &incoming.analysis,
+            u32::from(self.config.automix.blend_bars.max(1)),
+            f64::from(self.config.automix.fallback_seconds.max(2)),
+        );
+    }
+
+    fn poll_mix(&mut self) {
+        while let Ok(message) = self.mix_rx.try_recv() {
+            match message {
+                MixMessage::Analyzed { video_id, result } => {
+                    self.mix.finish_pending(&video_id);
+                    match result {
+                        Ok(analysis) => {
+                            crate::mix::remember_analysis(&video_id, &analysis);
+                            self.mix.insert_analysis(video_id, analysis);
+                            self.maybe_plan_mix();
+                        }
+                        Err(error) => self.append_playback_diagnostic(format!(
+                            "Automix analysis failed for this track: {error}"
+                        )),
+                    }
+                }
+                MixMessage::Prepared { video_id, result } => {
+                    self.mix.finish_pending(&video_id);
+                    match result {
+                        Ok(track) => {
+                            crate::mix::remember_analysis(&video_id, &track.analysis);
+                            self.mix.insert_prepared(track);
+                            self.maybe_plan_mix();
+                        }
+                        Err(error) => self.append_playback_diagnostic(format!(
+                            "Automix could not prepare the next track: {error}"
+                        )),
+                    }
+                }
+            }
+        }
+
+        self.poll_mix_deck_events();
+        if std::mem::take(&mut self.pending_soundproof_auto_skip) {
+            // Deferred so the handoff finishes before SoundProof can skip the track,
+            // which would otherwise cancel the mix mid-transition.
+            self.maybe_soundproof_skip();
+        }
+        if !self.config.automix.enabled || self.player.is_none() {
+            return;
+        }
+        if self.mix.transition.is_none() {
+            self.maybe_plan_mix();
+            self.try_start_mix();
+        }
+        self.drive_mix();
+        self.drive_tempo_ramp();
+    }
+
+    fn poll_mix_deck_events(&mut self) {
+        while let Some(event) = self
+            .mix_player
+            .as_ref()
+            .and_then(|deck| deck.try_recv().ok())
+        {
+            match event {
+                PlayerEvent::FileLoaded => {
+                    if let Some(transition) = &mut self.mix.transition {
+                        transition.incoming_loaded = true;
+                    }
+                }
+                PlayerEvent::Position(position) => {
+                    if let Some(transition) = &mut self.mix.transition {
+                        transition.incoming_position = position;
+                    }
+                }
+                PlayerEvent::Seeked(position) => {
+                    if let Some(transition) = &mut self.mix.transition {
+                        transition.incoming_position = position;
+                    }
+                }
+                PlayerEvent::EndOfFile => {
+                    let outgoing = self
+                        .mix
+                        .transition
+                        .as_ref()
+                        .is_some_and(|transition| transition.handoff_done);
+                    if outgoing {
+                        self.finish_mix();
+                    } else {
+                        self.abort_transition("Automix deck ended early.");
+                        break;
+                    }
+                }
+                PlayerEvent::Error(error) => {
+                    self.abort_transition(&format!("Automix deck failed: {error}"));
+                    break;
+                }
+                PlayerEvent::Duration(_) | PlayerEvent::Paused(_) | PlayerEvent::Diagnostic(_) => {}
+            }
+        }
+    }
+
+    fn try_start_mix(&mut self) {
+        if self.mix.transition.is_some() || !matches!(self.playback.status, PlaybackStatus::Playing)
+        {
+            return;
+        }
+        let Some(plan) = self.mix.plan.clone() else {
+            return;
+        };
+        if self
+            .playback
+            .track
+            .as_ref()
+            .map(|track| track.video_id.as_str())
+            != Some(plan.outgoing_video_id.as_str())
+        {
+            return;
+        }
+        if self.playback.position < plan.preload_at() {
+            return;
+        }
+        let Some(index) = self.playback.queue_index else {
+            return;
+        };
+        let Some(next_track) = self.playback.queue.get(index + 1).cloned() else {
+            return;
+        };
+        if next_track.video_id != plan.incoming_video_id {
+            return;
+        }
+        let Some(prepared) = self.mix.prepared_track(&plan.incoming_video_id) else {
+            return;
+        };
+        let audio_filter = if plan.kind != MixKind::Crossfade {
+            let clash = if self.config.automix.vocal_separation {
+                plan.vocal_overlap.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let (_, entry) = match plan.kind {
+                MixKind::Beatmatched => blend_filters(0.0, clash),
+                MixKind::DjFilter => filter_transition_filters(0.0, clash),
+                MixKind::Crossfade => unreachable!(),
+            };
+            let (_, bass) = bass_swap_high_pass(
+                0.0,
+                plan.bass_swap_fraction,
+                plan.overlap_beats,
+                self.config.automix.bass_swap,
+            );
+            entry
+                .into_iter()
+                .chain(bass)
+                .reduce(f64::max)
+                .map(high_pass_filter)
+        } else {
+            None
+        };
+        let options = StartOptions {
+            start_seconds: Some(plan.incoming_cue),
+            paused: true,
+            volume: Some(0.0),
+            speed: Some(plan.tempo_ratio),
+            audio_filter,
+        };
+        match MpvPlayer::start_with(&prepared.stream.url, options) {
+            Ok(player) => {
+                self.mix_player = Some(player);
+                self.mix.transition = Some(Transition::new(plan));
+            }
+            Err(error) => {
+                self.append_playback_diagnostic(format!(
+                    "Automix could not arm the incoming deck: {error}"
+                ));
+                self.mix
+                    .failed_plans
+                    .insert((plan.outgoing_video_id, plan.incoming_video_id));
+                self.mix.plan = None;
+            }
+        }
+    }
+
+    fn drive_mix(&mut self) {
+        let Some(mut transition) = self.mix.transition.take() else {
+            return;
+        };
+
+        // The queue can change underneath a running transition (next/previous/queue
+        // selection). Abort cleanly and restore the outgoing deck before bailing out.
+        if !transition.handoff_done {
+            let queue_matches = self
+                .playback
+                .track
+                .as_ref()
+                .is_some_and(|track| track.video_id == transition.plan.outgoing_video_id)
+                && self
+                    .playback
+                    .queue_index
+                    .and_then(|index| self.playback.queue.get(index + 1))
+                    .is_some_and(|track| track.video_id == transition.plan.incoming_video_id);
+            if !queue_matches {
+                self.mix.transition = Some(transition);
+                self.abort_transition("Automix stopped: the queue changed during the transition.");
+                return;
+            }
+        }
+
+        if !transition.incoming_loaded {
+            self.mix.transition = Some(transition);
+            return;
+        }
+
+        // Freeze the blend while paused instead of letting wall-clock time advance it.
+        if !matches!(self.playback.status, PlaybackStatus::Playing) {
+            if transition.phase_pulse_until.take().is_some()
+                && let Some(deck) = self.mix_player.as_mut()
+            {
+                let _ = deck.set_speed(transition.plan.tempo_ratio);
+            }
+            transition.reset_phase_lock();
+            transition.pause();
+            self.mix.transition = Some(transition);
+            return;
+        }
+        transition.resume();
+
+        if transition.started_at.is_none() {
+            if self.playback.position < transition.plan.mix_start {
+                self.mix.transition = Some(transition);
+                return;
+            }
+            if let Some(deck) = self.mix_player.as_mut()
+                && let Err(error) = deck.set_paused(false)
+            {
+                self.mix.transition = Some(transition);
+                self.abort_transition(&format!(
+                    "Automix could not start the incoming deck: {error}"
+                ));
+                return;
+            }
+            let now = Instant::now();
+            transition.started_at = Some(now);
+            transition.begin_phase_lock(now);
+        }
+
+        self.drive_phase_lock(&mut transition);
+
+        let progress = transition.progress();
+        let beatmatched = transition.plan.kind == MixKind::Beatmatched;
+        let filtered = transition.plan.kind == MixKind::DjFilter;
+        let clash = if self.config.automix.vocal_separation {
+            transition.plan.vocal_overlap.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let (outgoing_gain, incoming_gain) = match transition.plan.kind {
+            MixKind::Beatmatched => {
+                blend_gains(progress, clash, transition.plan.bass_swap_fraction)
+            }
+            MixKind::DjFilter => filter_transition_gains(progress, clash),
+            MixKind::Crossfade => equal_power_gains(progress),
+        };
+        // After the handoff the physical decks have swapped roles: `player` is the
+        // incoming deck and `mix_player` is the retiring outgoing deck.
+        let (active_gain, retiring_gain) = if transition.handoff_done {
+            (incoming_gain, outgoing_gain)
+        } else {
+            (outgoing_gain, incoming_gain)
+        };
+        if let Some(deck) = self.player.as_mut() {
+            let _ = deck.set_volume(active_gain * 100.0);
+        }
+        if let Some(deck) = self.mix_player.as_mut() {
+            let _ = deck.set_volume(retiring_gain * 100.0);
+        }
+
+        // A beat-matched blend is shaped by filters as well as faders: the
+        // outgoing track darkens as it leaves, the incoming one enters with its
+        // body lifted, and the low end changes hands once around the swap.
+        // Combine them into one chain per deck and only send a new chain when a
+        // quantised corner actually moves, so mpv is not asked to rebuild its
+        // filter graph on every tick.
+        let (outgoing_low_pass, incoming_high_pass) = match transition.plan.kind {
+            MixKind::Beatmatched => blend_filters(progress, clash),
+            MixKind::DjFilter => filter_transition_filters(progress, clash),
+            MixKind::Crossfade if clash >= 0.02 => blend_filters(progress, clash),
+            MixKind::Crossfade => (None, None),
+        };
+        let (outgoing_bass_cut, incoming_bass_cut) = if beatmatched || filtered {
+            bass_swap_high_pass(
+                progress,
+                transition.plan.bass_swap_fraction,
+                transition.plan.overlap_beats,
+                self.config.automix.bass_swap,
+            )
+        } else {
+            (None, None)
+        };
+        // Two high-passes in series would be steeper than either gesture asks
+        // for, so keep the higher of the entry and bass corners.
+        let incoming_hp = incoming_high_pass
+            .into_iter()
+            .chain(incoming_bass_cut)
+            .reduce(f64::max);
+        let outgoing_filter = audio_filter_chain(&[
+            outgoing_low_pass.map(low_pass_filter),
+            outgoing_bass_cut.map(high_pass_filter),
+        ]);
+        let incoming_filter = audio_filter_chain(&[incoming_hp.map(high_pass_filter)]);
+        let (active_filter, retiring_filter) = if transition.handoff_done {
+            (incoming_filter, outgoing_filter)
+        } else {
+            (outgoing_filter, incoming_filter)
+        };
+        if transition.last_active_filter != active_filter {
+            if let Some(deck) = self.player.as_mut() {
+                let _ = deck.set_audio_filter(active_filter.as_deref());
+            }
+            transition.last_active_filter = active_filter;
+        }
+        if transition.last_retiring_filter != retiring_filter {
+            if let Some(deck) = self.mix_player.as_mut() {
+                let _ = deck.set_audio_filter(retiring_filter.as_deref());
+            }
+            transition.last_retiring_filter = retiring_filter;
+        }
+        let handoff_at = if beatmatched {
+            transition.plan.bass_swap_fraction
+        } else {
+            0.5
+        };
+        if !transition.handoff_done && progress >= handoff_at {
+            self.mix.transition = Some(transition);
+            if !self.handoff_mix() {
+                self.abort_transition("Automix stopped: could not hand off at the bass swap.");
+            }
+            return;
+        }
+        if progress >= 1.0 {
+            self.mix.transition = Some(transition);
+            self.finish_mix();
+            return;
+        }
+        self.mix.transition = Some(transition);
+    }
+
+    /// Keeps the incoming deck's beats on the outgoing track's by pulsing its
+    /// speed the way a DJ rides the jog wheel.
+    fn drive_phase_lock(&mut self, transition: &mut Transition) {
+        if transition.handoff_done || transition.plan.kind != MixKind::Beatmatched {
+            return;
+        }
+        let Some(outgoing) = self.mix.analysis(&transition.plan.outgoing_video_id) else {
+            return;
+        };
+        let Some(incoming) = self.mix.analysis(&transition.plan.incoming_video_id) else {
+            return;
+        };
+        let speed = transition.phase_lock_speed(
+            &outgoing,
+            self.playback.position,
+            &incoming,
+            transition.incoming_position,
+            Instant::now(),
+        );
+        if let Some(speed) = speed
+            && let Some(deck) = self.mix_player.as_mut()
+        {
+            let _ = deck.set_speed(speed);
+        }
+    }
+
+    /// Promotes the incoming deck at the blend midpoint. Returns `false` when the
+    /// handoff could not happen so the caller can abort and restore the outgoing deck.
+    fn handoff_mix(&mut self) -> bool {
+        let Some(transition) = self.mix.transition.as_ref() else {
+            return false;
+        };
+        if transition.handoff_done {
+            return true;
+        }
+        let plan = transition.plan.clone();
+        let incoming_position = transition.incoming_position;
+        let Some(index) = self.playback.queue_index else {
+            return false;
+        };
+        let Some(next_track) = self.playback.queue.get(index + 1).cloned() else {
+            return false;
+        };
+        if next_track.video_id != plan.incoming_video_id {
+            return false;
+        }
+        if self
+            .playback
+            .track
+            .as_ref()
+            .map(|track| track.video_id.as_str())
+            != Some(plan.outgoing_video_id.as_str())
+        {
+            return false;
+        }
+        let Some(prepared) = self.mix.prepared_track(&plan.incoming_video_id) else {
+            return false;
+        };
+
+        let Some(incoming) = self.mix_player.take() else {
+            return false;
+        };
+        let outgoing = self.player.take();
+        self.player = Some(incoming);
+        self.mix_player = outgoing;
+
+        self.send_final_watch_report();
+        self.playback.queue_index = Some(index + 1);
+        self.up_next_state.select(Some(index + 1));
+        self.playback.track = Some(next_track.clone());
+        self.playback.stream_url = Some(prepared.stream.url.clone());
+        self.playback.watch_tracking = prepared.stream.tracking.clone();
+        self.playback.position = incoming_position.max(plan.incoming_cue);
+        self.playback.duration = if prepared.analysis.duration > 1.0 {
+            prepared.analysis.duration
+        } else {
+            next_track
+                .duration
+                .as_deref()
+                .and_then(parse_track_duration)
+                .map_or(0.0, |duration| duration as f64)
+        };
+        self.playback.error = None;
+        self.playback.status = PlaybackStatus::Playing;
+        self.pending_pause = None;
+        if let Some(track) = &mut self.playback.track {
+            track.views = prepared.stream.views;
+            track.likes = prepared.stream.likes;
+        }
+        self.last_watch_report = None;
+        self.soundproof_assessed_track = None;
+        self.request_lyrics(&next_track);
+        self.request_sponsorblock_segments(next_track.video_id.clone());
+        // Assess without auto-skipping mid-handoff; the skip runs on a later tick.
+        self.refresh_soundproof_assessment(false, false);
+        self.pending_soundproof_auto_skip = true;
+        self.report_watch_start();
+        if let Some(transition) = &mut self.mix.transition {
+            transition.handoff_done = true;
+            transition.reset_phase_lock();
+            // The physical decks just swapped roles; keep the per-deck filter
+            // cache aligned with the deck each value was sent to.
+            std::mem::swap(
+                &mut transition.last_active_filter,
+                &mut transition.last_retiring_filter,
+            );
+        }
+        // The promoted deck may have been mid-nudge; finish on the plain
+        // tempo match and let the ease-back walk it home later.
+        if let Some(player) = self.player.as_mut() {
+            let _ = player.set_speed(plan.tempo_ratio);
+        }
+        let mut keep = vec![next_track.video_id.clone()];
+        if let Some(following) = self.playback.queue.get(index + 2) {
+            keep.push(following.video_id.clone());
+        }
+        self.mix.retain_tracks(&keep);
+        self.prepare_next_track(index + 1);
+        true
+    }
+
+    fn finish_mix(&mut self) {
+        self.mix_player = None;
+        self.mix.plan = None;
+        let Some(transition) = self.mix.transition.take() else {
+            return;
+        };
+        if transition.handoff_done {
+            // The promoted deck may still carry a mid-blend gain or bass cut.
+            self.restore_outgoing_deck();
+            self.start_tempo_ramp(transition.plan.tempo_ratio);
+            self.playback.status = PlaybackStatus::Playing;
+        }
+    }
+
+    fn start_tempo_ramp(&mut self, ratio: f64) {
+        if (ratio - 1.0).abs() <= 0.001 {
+            return;
+        }
+        let duration = f64::from(self.config.automix.tempo_ramp_seconds.max(1));
+        let mut ramp = TempoRamp::new(ratio, duration);
+        if matches!(self.playback.status, PlaybackStatus::Paused) {
+            ramp.pause();
+        }
+        self.mix.tempo_ramp = Some(ramp);
+    }
+
+    fn drive_tempo_ramp(&mut self) {
+        if !matches!(self.playback.status, PlaybackStatus::Playing) {
+            return;
+        }
+        let Some(ramp) = self.mix.tempo_ramp else {
+            return;
+        };
+        match ramp.speed() {
+            Some(speed) => {
+                if let Some(player) = self.player.as_mut() {
+                    let _ = player.set_speed(speed);
+                }
+            }
+            None => {
+                if let Some(player) = self.player.as_mut() {
+                    let _ = player.set_speed(1.0);
+                }
+                self.mix.tempo_ramp = None;
+            }
+        }
+    }
+
+    /// Restores the active deck's gain and EQ to normal after an aborted transition.
+    fn restore_outgoing_deck(&mut self) {
+        if let Some(player) = self.player.as_mut() {
+            let _ = player.set_volume(100.0);
+            let _ = player.set_audio_filter(None);
+        }
+    }
+
+    /// Drops the second deck and any planned transition without touching the active deck.
+    fn cancel_mix(&mut self) {
+        let handoff_ratio = self
+            .mix
+            .transition
+            .as_ref()
+            .filter(|transition| transition.handoff_done)
+            .map(|transition| transition.plan.tempo_ratio);
+        let had_ramp = self.mix.tempo_ramp.take().is_some();
+        if (had_ramp || handoff_ratio.is_some())
+            && let Some(player) = self.player.as_mut()
+        {
+            let _ = player.set_speed(1.0);
+        }
+        self.restore_outgoing_deck();
+        self.pending_soundproof_auto_skip = false;
+        self.mix_player = None;
+        self.mix.transition = None;
+        self.mix.plan = None;
+    }
+
+    fn abort_transition(&mut self, reason: &str) {
+        let handed_off = self
+            .mix
+            .transition
+            .as_ref()
+            .filter(|transition| transition.handoff_done)
+            .map(|transition| transition.plan.tempo_ratio);
+        if self.mix.transition.is_some() {
+            self.append_playback_diagnostic(reason.to_owned());
+        }
+        self.restore_outgoing_deck();
+        self.pending_soundproof_auto_skip = false;
+        self.mix_player = None;
+        self.mix.transition = None;
+        self.mix.plan = None;
+        if let Some(ratio) = handed_off {
+            self.start_tempo_ramp(ratio);
+        }
+        if !matches!(self.playback.status, PlaybackStatus::Paused) {
+            self.playback.status = PlaybackStatus::Playing;
+        }
+    }
+
+    fn abort_mix_for_seek(&mut self) {
+        if self.mix.transition.is_some() || self.mix.tempo_ramp.is_some() {
+            self.cancel_mix();
+        }
+    }
+
     fn next_track(&mut self) {
         let Some(current) = self.playback.queue_index else {
             return;
@@ -2122,6 +3040,19 @@ impl App {
     }
 
     fn advance_after_end_of_file(&mut self) {
+        if let Some(transition) = self.mix.transition.as_ref()
+            && !transition.handoff_done
+        {
+            let can_handoff = transition.incoming_loaded && self.mix_player.is_some();
+            if can_handoff && self.handoff_mix() {
+                // The outgoing deck ran out before the planned overlap ended. Promote the
+                // incoming deck instead of letting the queue jump to the track after it.
+                self.restore_outgoing_deck();
+                self.finish_mix();
+                return;
+            }
+            self.abort_transition("Automix stopped: the outgoing deck ended early.");
+        }
         let has_next = self
             .playback
             .queue_index
@@ -2358,7 +3289,7 @@ impl App {
             return;
         };
         let position = self.playback.position;
-        self.runtime.spawn(async move {
+        self.runtime().spawn(async move {
             let _ = ytmusic.report_watch_time(&tracking, position, false).await;
         });
         self.last_watch_report = Some(Instant::now());
@@ -2374,7 +3305,7 @@ impl App {
         let Some(ytmusic) = self.ytmusic.clone() else {
             return;
         };
-        self.runtime.spawn(async move {
+        self.runtime().spawn(async move {
             let _ = ytmusic.report_playback_start(&tracking).await;
         });
         self.last_watch_report = Some(Instant::now());
@@ -2393,7 +3324,7 @@ impl App {
             return;
         };
         let position = self.playback.position;
-        self.runtime.spawn(async move {
+        self.runtime().spawn(async move {
             let _ = ytmusic.report_watch_time(&tracking, position, true).await;
         });
         self.last_watch_report = None;
@@ -2410,7 +3341,7 @@ impl App {
             return;
         };
         let position = self.playback.position;
-        self.runtime.block_on(async move {
+        self.runtime().block_on(async move {
             let _ = ytmusic.report_watch_time(&tracking, position, true).await;
         });
         self.last_watch_report = None;
@@ -2476,7 +3407,9 @@ fn lyrics_response_matches(current_video_id: Option<&str>, response_video_id: &s
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mix::PreparedStream;
     use crate::scraper::ytmusic::UpNextTrack;
+    use std::sync::Arc;
 
     #[test]
     fn appends_automix_after_its_seed_track() {
@@ -2505,6 +3438,57 @@ mod tests {
                 "automix-second"
             ]
         );
+    }
+
+    #[test]
+    fn plans_first_transition_when_automix_queue_arrives_after_playback() {
+        let runtime = Runtime::new().expect("runtime");
+        let (_init_sender, init_receiver) = mpsc::channel();
+        let mut config = Config::default();
+        config.automix.enabled = true;
+        let mut app = App::new(
+            runtime,
+            MprisService::start(),
+            init_receiver,
+            config,
+            false,
+            None,
+            None,
+        );
+        app.playback.track = Some(playback("seed"));
+        app.playback.queue = vec![playback("seed")];
+        app.playback.queue_index = Some(0);
+        app.playback.duration = 240.0;
+        app.mix.insert_analysis("seed".to_owned(), mix_analysis());
+        app.mix.insert_prepared(PreparedTrack {
+            video_id: "next".to_owned(),
+            analysis: Arc::new(mix_analysis()),
+            stream: PreparedStream {
+                url: "https://example.invalid/audio".to_owned(),
+                tracking: None,
+                views: None,
+                likes: None,
+            },
+        });
+        let (sender, receiver) = mpsc::channel();
+        sender
+            .send(Ok(UpNextQueue {
+                tracks: vec![up_next("seed"), up_next("next")],
+                current_index: 0,
+            }))
+            .expect("queue response");
+        app.up_next_receiver = Some(receiver);
+        app.up_next_mode = UpNextLoadMode::Append;
+
+        app.poll_up_next();
+
+        assert!(
+            app.mix.plan.as_ref().is_some_and(|plan| {
+                plan.outgoing_video_id == "seed" && plan.incoming_video_id == "next"
+            }),
+            "the newly appended next track did not arm the first transition"
+        );
+        app.shutdown();
     }
 
     #[test]
@@ -2566,6 +3550,31 @@ mod tests {
             album: None,
             duration: None,
             art_url: None,
+        }
+    }
+
+    fn mix_analysis() -> TrackAnalysis {
+        let beat = 0.5_f32;
+        let beats = (0..480)
+            .map(|index| index as f32 * beat + 0.1)
+            .collect::<Vec<_>>();
+        let downbeats = beats.iter().copied().step_by(4).collect::<Vec<_>>();
+        TrackAnalysis {
+            version: 4,
+            bpm: 120.0,
+            bpm_confidence: 0.9,
+            grid_stability: 0.8,
+            key_name: Some("A minor".to_owned()),
+            key_camelot: Some("8A".to_owned()),
+            duration: 240.0,
+            beats,
+            bars: downbeats.clone(),
+            downbeats,
+            vocal_activity: Vec::new(),
+            vocal_hop_seconds: 0.0,
+            energy_curve: vec![0.5; 480],
+            bass_energy_curve: vec![0.5; 480],
+            energy_hop_seconds: 0.5,
         }
     }
 }

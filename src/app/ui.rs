@@ -635,11 +635,7 @@ impl App {
         let automix_status = if !self.config.automix.enabled {
             "Off · beat-matched DJ transitions between queued tracks".to_owned()
         } else if let Some(transition) = &self.mix.transition {
-            format!(
-                "Mixing {:.0} → {:.0} BPM",
-                transition.plan.outgoing_bpm,
-                transition.plan.incoming_bpm_after_match()
-            )
+            format!("Mixing {}", transition.plan.tempo_label())
         } else if self.mix.plan.is_some() {
             "Enabled · next transition is planned".to_owned()
         } else {
@@ -1541,11 +1537,7 @@ impl App {
             return None;
         }
         if let Some(transition) = &self.mix.transition {
-            let bpms = format!(
-                "{:.0}→{:.0} BPM",
-                transition.plan.outgoing_bpm,
-                transition.plan.incoming_bpm_after_match()
-            );
+            let bpms = transition.plan.tempo_label();
             return Some(match transition.plan.kind {
                 MixKind::Beatmatched => {
                     format!("MIX {} bars · {bpms}", transition.plan.bars)

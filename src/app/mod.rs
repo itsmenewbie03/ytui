@@ -10,10 +10,9 @@ use self::mpris::{MprisCommand, MprisService, MprisSnapshot};
 use crate::config::{Config, Credentials, MiniPlayerLayout, SponsorBlockCategory};
 use crate::lyrics::{Lyrics, LyricsClient, LyricsFetchError, LyricsTrack};
 use crate::mix::{
-    MixKind, MixState, PreparedTrack, TempoRamp, TrackAnalysis, Transition, analyze_url_async,
-    audio_filter_chain, bass_swap_high_pass, blend_filters, blend_gains, equal_power_gains,
-    filter_transition_filters, filter_transition_gains, high_pass_filter, low_pass_filter,
-    plan_transition, prepare_track,
+    MixFilter, MixKind, MixState, PreparedTrack, TempoRamp, TrackAnalysis, Transition,
+    analyze_url_async, bass_swap_high_pass, blend_filters, blend_gains, equal_power_gains,
+    filter_transition_filters, filter_transition_gains, plan_transition, prepare_track,
 };
 use crate::player::{MpvPlayer, PlayerEvent, StartOptions, copy_to_clipboard};
 use crate::scraper::ytmusic::{
@@ -2589,37 +2588,16 @@ impl App {
         let Some(prepared) = self.mix.prepared_track(&plan.incoming_video_id) else {
             return;
         };
-        let audio_filter = if plan.kind != MixKind::Crossfade {
-            let clash = if self.config.automix.vocal_separation {
-                plan.vocal_overlap.clamp(0.0, 1.0)
-            } else {
-                0.0
-            };
-            let (_, entry) = match plan.kind {
-                MixKind::Beatmatched => blend_filters(0.0, clash),
-                MixKind::DjFilter => filter_transition_filters(0.0, clash),
-                MixKind::Crossfade => unreachable!(),
-            };
-            let (_, bass) = bass_swap_high_pass(
-                0.0,
-                plan.bass_swap_fraction,
-                plan.overlap_beats,
-                self.config.automix.bass_swap,
-            );
-            entry
-                .into_iter()
-                .chain(bass)
-                .reduce(f64::max)
-                .map(high_pass_filter)
-        } else {
-            None
-        };
+        // Every deck is born with a neutral graph. mpv restores the *initial*
+        // graph on seek, so a deck that starts with an entry high-pass would
+        // bring that filter back whenever the listener seeks later. The entry
+        // filter is instead sent once the deck is actually advancing, while its
+        // fader is still near zero.
         let options = StartOptions {
             start_seconds: Some(plan.incoming_cue),
             paused: true,
             volume: Some(0.0),
             speed: Some(plan.tempo_ratio),
-            audio_filter,
         };
         match MpvPlayer::start_with(&prepared.stream.url, options) {
             Ok(player) => {
@@ -2735,9 +2713,8 @@ impl App {
         // A beat-matched blend is shaped by filters as well as faders: the
         // outgoing track darkens as it leaves, the incoming one enters with its
         // body lifted, and the low end changes hands once around the swap.
-        // Combine them into one chain per deck and only send a new chain when a
-        // quantised corner actually moves, so mpv is not asked to rebuild its
-        // filter graph on every tick.
+        // Update the existing lavfi graph in place. Replacing mpv's `af` chain
+        // here resets filter state and creates a discontinuity on every tick.
         let (outgoing_low_pass, incoming_high_pass) = match transition.plan.kind {
             MixKind::Beatmatched => blend_filters(progress, clash),
             MixKind::DjFilter => filter_transition_filters(progress, clash),
@@ -2760,27 +2737,40 @@ impl App {
             .into_iter()
             .chain(incoming_bass_cut)
             .reduce(f64::max);
-        let outgoing_filter = audio_filter_chain(&[
-            outgoing_low_pass.map(low_pass_filter),
-            outgoing_bass_cut.map(high_pass_filter),
-        ]);
-        let incoming_filter = audio_filter_chain(&[incoming_hp.map(high_pass_filter)]);
+        let outgoing_filter = MixFilter {
+            low_pass_hz: outgoing_low_pass,
+            high_pass_hz: outgoing_bass_cut,
+        };
+        let incoming_filter = MixFilter {
+            low_pass_hz: None,
+            high_pass_hz: incoming_hp,
+        };
         let (active_filter, retiring_filter) = if transition.handoff_done {
             (incoming_filter, outgoing_filter)
         } else {
             (outgoing_filter, incoming_filter)
         };
-        if transition.last_active_filter != active_filter {
+        if transition
+            .last_active_filter
+            .is_none_or(|previous| previous.differs_from(active_filter))
+        {
             if let Some(deck) = self.player.as_mut() {
-                let _ = deck.set_audio_filter(active_filter.as_deref());
+                let _ = deck.set_mix_filters(active_filter.low_pass_hz, active_filter.high_pass_hz);
             }
-            transition.last_active_filter = active_filter;
+            transition.last_active_filter = Some(active_filter);
         }
-        if transition.last_retiring_filter != retiring_filter {
+        let retiring_graph_is_running = transition.handoff_done
+            || transition.incoming_position > transition.plan.incoming_cue + 0.01;
+        if retiring_graph_is_running
+            && transition
+                .last_retiring_filter
+                .is_none_or(|previous| previous.differs_from(retiring_filter))
+        {
             if let Some(deck) = self.mix_player.as_mut() {
-                let _ = deck.set_audio_filter(retiring_filter.as_deref());
+                let _ =
+                    deck.set_mix_filters(retiring_filter.low_pass_hz, retiring_filter.high_pass_hz);
             }
-            transition.last_retiring_filter = retiring_filter;
+            transition.last_retiring_filter = Some(retiring_filter);
         }
         let handoff_at = if beatmatched {
             transition.plan.bass_swap_fraction
@@ -2975,12 +2965,13 @@ impl App {
     fn restore_outgoing_deck(&mut self) {
         if let Some(player) = self.player.as_mut() {
             let _ = player.set_volume(100.0);
-            let _ = player.set_audio_filter(None);
+            let _ = player.set_mix_filters(None, None);
         }
     }
 
     /// Drops the second deck and any planned transition without touching the active deck.
     fn cancel_mix(&mut self) {
+        let had_transition = self.mix.transition.is_some();
         let handoff_ratio = self
             .mix
             .transition
@@ -2993,7 +2984,12 @@ impl App {
         {
             let _ = player.set_speed(1.0);
         }
-        self.restore_outgoing_deck();
+        // A fresh session calls this right after spawning the deck. There is no
+        // mix to unwind then, and the new graph has not processed audio yet, so
+        // a reset would be rejected. Only restore a deck that a mix touched.
+        if had_transition || had_ramp {
+            self.restore_outgoing_deck();
+        }
         self.pending_soundproof_auto_skip = false;
         self.mix_player = None;
         self.mix.transition = None;
@@ -3259,6 +3255,9 @@ impl App {
             self.playback.stream_copied = true;
             full_message.push('\n');
             full_message.push_str(&clipboard_message);
+        }
+        if let Some(path) = crate::player::playback_log_path() {
+            full_message.push_str(&format!("\nPlayback log: {}", path.display()));
         }
         self.playback.error = Some(full_message.clone());
         self.notification = Some(Notification::error("Playback failed", full_message));

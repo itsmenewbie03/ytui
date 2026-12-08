@@ -101,6 +101,12 @@ ytui
 
 Once it opens, choose a home item or press `/`, type a search, and press `Enter` to start listening.
 
+### 🧰 Playback logs
+
+ytui writes one log per session under `~/.cache/ytui/logs/playback-<pid>.log`. Logs always include mpv lifecycle messages, stderr warnings, and command failures with the exact request ID and JSON that failed. Playback errors also print the log path. Older logs are pruned after seven days, and signed stream URLs are redacted.
+
+Set `YTUI_PLAYBACK_TRACE=1` before launching to record every mpv command and response. This is useful for diagnosing transitions but is intentionally off by default because the UI tick rate can produce many commands.
+
 ## 🔐 Optional Sign-In
 
 Open **Settings**, select **YouTube Music Account**, and press `Enter` to import a Netscape-format `cookies.txt` file. The recommended export flow follows [yt-dlp's YouTube guidance](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies):
@@ -127,7 +133,7 @@ Open **Settings**, select **SponsorBlock** under **Playback**, and enable the se
 
 Automix can blend the current track into the next one instead of cutting at the track boundary. Open **Settings**, move to **Playback**, enable **Automix (beat-matched transitions)**, then use `h` / `l` / `Enter` to choose a 4, 8, 16, or 32 bar blend and toggle the bass swap.
 
-When enabled, ytui prepares the next queued track on a second `mpv` deck, analyses tempo, beat grids, arrangement energy, bass energy, and vocal activity, then caches the result under `~/.cache/ytui/mix/`. Beat-matched transitions start on an outgoing phrase boundary, align the incoming drop inside the overlap, time the bass handoff from the tracks' low-frequency structure, and glide the incoming deck back to its native tempo afterward. Tempo matching stays within a ±8% deck-speed range; pairs outside that range remain at native speed and use a filtered DJ handoff instead. If a trustworthy beat grid is unavailable, ytui uses a plain equal-power crossfade. Analysis is local; nothing is uploaded.
+When enabled, ytui prepares the next queued track on a second `mpv` deck, analyses tempo, beat grids, arrangement energy, bass energy, and vocal activity, then caches the result under `~/.cache/ytui/mix/`. Beat-matched transitions start on an outgoing phrase boundary, align the incoming drop inside the overlap, time the bass handoff from the tracks' low-frequency structure, and glide the incoming deck back to its native tempo afterward. Tempo matching stays within a ±8% deck-speed range; pairs outside that range remain at native speed and use a filtered DJ handoff instead. Half/double-time matches require stable bar structure and are identified explicitly in the player. If a trustworthy beat grid is unavailable, ytui uses a plain equal-power crossfade. Analysis is local; nothing is uploaded.
 
 Automix also avoids stacking two lead vocals. Analysis estimates a vocal-presence curve for each track with the [Open-Unmix](https://github.com/sigsep/open-unmix-pytorch) UMX-HQ int8 ONNX model (the export distributed with BitChord), and when both tracks are predicted to be singing through the overlap, the outgoing track is low-passed while the incoming track is high-passed through the clash. If the model is unavailable (for example, offline on first use), Automix simply blends without vocal filtering. The model is downloaded once to `~/.cache/ytui/models/` (about 9 MB); toggle **Separate overlapping vocals** in **Settings → Playback** to disable it.
 

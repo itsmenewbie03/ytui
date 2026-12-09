@@ -83,11 +83,16 @@ The original excerpt already contains full-scale PCM samples; the recombined
 output has the same full-scale sample counts, so the prototype introduced no
 additional clipping in the recombination.
 
-Listening evaluation is required before preferring MDX over UMX-HQ. This model
-is about 20x slower and 3.6x heavier in peak memory. Its weights are publicly
-downloadable, but an explicit weight redistribution license has not yet been
-located; it must not be bundled with ytui until provenance and redistribution
-rights are verified.
+The user accepted MDX over UMX-HQ after listening to both stems. This model is
+about 20x slower and 3.6x heavier in peak memory.
+
+The Hugging Face repository `niobures/uvr-resources` declares `license: mit` in
+its model card and API metadata. Its Git LFS pointer for
+`models/MDXNet/UVR-MDX-NET-Inst_HQ_5.onnx` identifies SHA-256
+`811cb24095d865763752310848b7ec86aeede0626cb05749ab35350e46897000`,
+which exactly matches the benchmarked file. The project accepts this as its
+licensing basis. Provenance note: this is a third-party mirror declaration and
+the repository does not contain a standalone `LICENSE` file.
 
 ## Durable artifacts
 

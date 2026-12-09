@@ -16,7 +16,7 @@ This is throwaway prototype state. Every completed stage is checked before the n
 - [x] Cleaner MDX-Net candidate selected and checksum verified
 - [x] MDX-Net CPU reconstruction completed under timeout
 - [ ] MDX-Net listening evaluation completed
-- [ ] MDX-Net weight provenance and redistribution license verified
+- [x] MDX-Net licensing basis documented: exact-hash Hugging Face mirror declares MIT
 
 Safety limits:
 - Process one 30-second clip at a time.

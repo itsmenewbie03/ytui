@@ -43,6 +43,8 @@ You must have the following available on your system:
 
 Building requires the PipeWire and ALSA development files (`pipewire` and `alsa-lib` on Arch Linux, or `libpipewire-0.3-dev` and `libasound2-dev` on Debian and Ubuntu). CPAL pulls in the ALSA backend on Linux even though ytui only opens the PipeWire host.
 
+On x86-64, vocal-presence analysis uses a bundled ONNX Runtime binary that requires AVX2. ytui detects CPUs without AVX2 and safely skips only vocal analysis; playback and the rest of Automix continue to work.
+
 Clipboard support is optional. Install `wl-copy`, `xclip`, or `xsel` if you want to copy playback diagnostics from the app.
 
 On Linux desktops, ytui automatically publishes playback metadata and controls over MPRIS when a D-Bus session is available. This supports media keys, lock-screen controls, `playerctl`, Waybar, KDE, and GNOME without an mpv plugin, including the current track's artwork.
@@ -135,7 +137,9 @@ Automix can blend the current track into the next one instead of cutting at the 
 
 When enabled, ytui prepares the next queued track on a second `mpv` deck, analyses tempo, beat grids, arrangement energy, bass energy, and vocal activity, then caches the result under `~/.cache/ytui/mix/`. Beat-matched transitions start on an outgoing phrase boundary, align the incoming drop inside the overlap, time the bass handoff from the tracks' low-frequency structure, and glide the incoming deck back to its native tempo afterward. Tempo matching stays within a ±8% deck-speed range; pairs outside that range remain at native speed and use a filtered DJ handoff instead. Half/double-time matches require stable bar structure and are identified explicitly in the player. If a trustworthy beat grid is unavailable, ytui uses a plain equal-power crossfade. Analysis is local; nothing is uploaded.
 
-Automix also avoids stacking two lead vocals. Analysis estimates a vocal-presence curve for each track with the [Open-Unmix](https://github.com/sigsep/open-unmix-pytorch) UMX-HQ int8 ONNX model (the export distributed with BitChord), and when both tracks are predicted to be singing through the overlap, the outgoing track is low-passed while the incoming track is high-passed through the clash. If the model is unavailable (for example, offline on first use), Automix simply blends without vocal filtering. The model is downloaded once to `~/.cache/ytui/models/` (about 9 MB); toggle **Separate overlapping vocals** in **Settings → Playback** to disable it.
+Automix also avoids stacking two lead vocals. Analysis estimates a vocal-presence curve for each track with the [Open-Unmix](https://github.com/sigsep/open-unmix-pytorch) UMX-HQ int8 ONNX model (the export distributed with BitChord), and when both tracks are predicted to be singing through the overlap, the outgoing track is low-passed while the incoming track is high-passed through the clash. This detects vocal activity for transition planning; it does not create or play separate vocal and instrumental stems.
+
+The prebuilt ONNX Runtime used on x86-64 requires AVX2. On an older CPU, or if the model is otherwise unavailable (for example, while offline on first use), ytui skips vocal analysis and continues with tempo, beat-grid, energy, and bass analysis. Automix then blends without vocal-clash filtering. The model is downloaded once to `~/.cache/ytui/models/` (about 9 MB); toggle **Separate overlapping vocals** in **Settings → Playback** to disable it.
 
 ### 🎤 Lyrics
 

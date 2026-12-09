@@ -191,6 +191,11 @@ fn model() -> Option<Arc<VocalModel>> {
 
 impl VocalModel {
     fn load() -> Result<Self, String> {
+        if !supports_prebuilt_ort() {
+            return Err(
+                "vocal analysis is unavailable: the bundled ONNX Runtime requires AVX2".to_owned(),
+            );
+        }
         let path = ensure_model()?;
         let environment = ort::init()
             .build()
@@ -207,6 +212,17 @@ impl VocalModel {
             _environment: environment,
             session: Mutex::new(session),
         })
+    }
+}
+
+fn supports_prebuilt_ort() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx2")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        true
     }
 }
 
@@ -294,5 +310,20 @@ mod tests {
         let high = (VOCAL_HIGH_BIN - 1) as f64 * rate;
         assert!(low <= 200.0 && low > 190.0);
         assert!((4000.0..4020.0).contains(&high));
+    }
+
+    #[test]
+    #[ignore = "loads the live ONNX model and is run under an emulated legacy CPU"]
+    fn prebuilt_runtime_respects_cpu_support() {
+        let result = VocalModel::load();
+        if supports_prebuilt_ort() {
+            assert!(result.is_ok(), "AVX2 runtime should load");
+        } else {
+            assert_eq!(
+                result.err().as_deref(),
+                Some("vocal analysis is unavailable: the bundled ONNX Runtime requires AVX2"),
+                "non-AVX2 CPU must skip ONNX Runtime"
+            );
+        }
     }
 }

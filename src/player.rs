@@ -513,6 +513,20 @@ fn playback_log() -> Option<&'static PlaybackLog> {
 }
 
 fn write_playback_log(player_id: u64, message: &str) {
+    write_playback_log_line(&format!("mpv-{player_id}"), message);
+}
+
+/// Records an Automix lifecycle event in the playback log.
+///
+/// IPC tracing is opt-in because it is very chatty, but transition decisions
+/// are rare and are exactly what a bug report needs. Keeping these on means a
+/// stutter can be diagnosed without asking the listener to reproduce it with
+/// `YTUI_PLAYBACK_TRACE=1`.
+pub fn log_mix_event(message: &str) {
+    write_playback_log_line("mix", message);
+}
+
+fn write_playback_log_line(label: &str, message: &str) {
     let Some(log) = playback_log() else {
         return;
     };
@@ -521,7 +535,7 @@ fn write_playback_log(player_id: u64, message: &str) {
         .unwrap_or_default()
         .as_millis();
     if let Ok(mut file) = log.file.lock() {
-        let _ = writeln!(file, "{millis} mpv-{player_id} {message}");
+        let _ = writeln!(file, "{millis} {label} {message}");
         let _ = file.flush();
     }
 }

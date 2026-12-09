@@ -16,7 +16,7 @@ use crate::mix::{
     filter_transition_filters, filter_transition_gains, plan_transition, prepare_track,
     shaping_clash,
 };
-use crate::player::{MpvPlayer, PlayerEvent, StartOptions, copy_to_clipboard};
+use crate::player::{MpvPlayer, PlayerEvent, StartOptions, copy_to_clipboard, log_mix_event};
 use crate::scraper::ytmusic::{
     AccountIdentity, AudioStreamInfo, PlaylistPlayback, UpNextQueue, YTMusic, YTMusicHomeFeed,
     YTMusicSearchResults,
@@ -1483,7 +1483,7 @@ impl App {
                     };
                 }
                 PlayerEvent::EndOfFile => self.advance_after_end_of_file(),
-                PlayerEvent::Diagnostic(message) => self.append_playback_diagnostic(message),
+                PlayerEvent::Diagnostic(message) => self.note_deck_diagnostic(message),
                 PlayerEvent::Error(error) => self.playback_error(format!("mpv error: {error}")),
             }
         }
@@ -2891,6 +2891,20 @@ impl App {
         {
             self.mix.stems = None;
         }
+        if let Some(plan) = &plan {
+            log_mix_event(&format!(
+                "plan {} -> {} kind={:?} mix_start={:.3} cue={:.3} blend={:.3}s bars={} ratio={:.4} clash={:.3}",
+                plan.outgoing_video_id,
+                plan.incoming_video_id,
+                plan.kind,
+                plan.mix_start,
+                plan.incoming_cue,
+                plan.blend_duration,
+                plan.bars,
+                plan.tempo_ratio,
+                plan.vocal_overlap,
+            ));
+        }
         self.mix.plan = plan;
         self.maybe_prepare_stems();
     }
@@ -3051,7 +3065,8 @@ impl App {
                     self.abort_transition(&format!("Automix deck failed: {error}"));
                     break;
                 }
-                PlayerEvent::Duration(_) | PlayerEvent::Paused(_) | PlayerEvent::Diagnostic(_) => {}
+                PlayerEvent::Diagnostic(message) => self.note_deck_diagnostic(message),
+                PlayerEvent::Duration(_) | PlayerEvent::Paused(_) => {}
             }
         }
         self.poll_stem_events();
@@ -3065,8 +3080,11 @@ impl App {
         {
             match event {
                 PlayerEvent::FileLoaded => {
-                    if let Some(transition) = &mut self.mix.transition {
+                    if let Some(transition) = &mut self.mix.transition
+                        && !transition.stem_loaded
+                    {
                         transition.stem_loaded = true;
+                        log_mix_event("stem clip loaded");
                     }
                 }
                 PlayerEvent::EndOfFile => {
@@ -3084,12 +3102,39 @@ impl App {
                     self.abort_stem(&format!("Stem deck failed: {error}"));
                     break;
                 }
+                PlayerEvent::Diagnostic(message) => self.note_deck_diagnostic(message),
                 PlayerEvent::Position(_)
                 | PlayerEvent::Seeked(_)
                 | PlayerEvent::Duration(_)
-                | PlayerEvent::Paused(_)
-                | PlayerEvent::Diagnostic(_) => {}
+                | PlayerEvent::Paused(_) => {}
             }
+        }
+    }
+
+    /// Handles an mpv diagnostic from any deck. A rejected filter update means
+    /// the deck's graph is not ready yet (or the command raced a seek). Forget
+    /// the cached filter corners so the next tick resends them instead of
+    /// assuming the gesture was applied.
+    fn note_deck_diagnostic(&mut self, message: String) {
+        let filter_failure = message.contains("\"af-command\"") && message.contains("ytui_mix");
+        if !filter_failure {
+            self.append_playback_diagnostic(message);
+            return;
+        }
+        if let Some(transition) = &mut self.mix.transition {
+            transition.last_active_filter = None;
+            transition.last_retiring_filter = None;
+        }
+        // Every attempt goes to the log, but a deck that keeps rejecting its
+        // graph must not flood the visible diagnostics pane.
+        log_mix_event(&message);
+        let already_reported = self
+            .playback
+            .diagnostics
+            .last()
+            .is_some_and(|last| last.contains("\"af-command\"") && last.contains("ytui_mix"));
+        if !already_reported {
+            self.playback.diagnostics.push(message);
         }
     }
 
@@ -3170,6 +3215,14 @@ impl App {
         } else {
             None
         };
+        log_mix_event(&format!(
+            "arming at {:.3} (mix_start {:.3}, offset {:.3}) stem={} ramp={}",
+            self.playback.position,
+            plan.mix_start,
+            plan.start_offset(self.playback.position),
+            if stem.is_some() { "yes" } else { "no" },
+            self.mix.tempo_ramp.is_some(),
+        ));
         match MpvPlayer::start_with(&prepared.stream.url, options) {
             Ok(player) => {
                 self.mix_player = Some(player);
@@ -3218,6 +3271,7 @@ impl App {
             transition.stem_active = true;
             transition.stem_loaded = false;
         }
+        log_mix_event(&format!("stem deck armed from {}", stems.path.display()));
         Ok(())
     }
 
@@ -3336,6 +3390,14 @@ impl App {
                     .unwrap_or(now),
             );
             transition.begin_phase_lock(now);
+            log_mix_event(&format!(
+                "blend started at offset {:.3}s (aligned={} stem={} incoming={:.3} progress={:.3})",
+                offset,
+                aligned,
+                transition.stem_active,
+                transition.incoming_position,
+                transition.progress(),
+            ));
         }
 
         self.drive_phase_lock(&mut transition);
@@ -3446,10 +3508,17 @@ impl App {
             } else {
                 self.player.as_mut()
             };
-            if let Some(deck) = deck {
-                let _ = deck.set_mix_filters(active_filter.low_pass_hz, active_filter.high_pass_hz);
+            let applied = deck.is_some_and(|deck| {
+                deck.set_mix_filters(active_filter.low_pass_hz, active_filter.high_pass_hz)
+                    .is_ok()
+            });
+            // A freshly spawned deck has not built its filter graph yet, so the
+            // first `af-command` is rejected. Recording the filter anyway would
+            // make the next tick think it was already applied and the entry
+            // high-pass would never reach the deck. Retry until mpv accepts it.
+            if applied {
+                transition.last_active_filter = Some(active_filter);
             }
-            transition.last_active_filter = Some(active_filter);
         }
         let retiring_graph_is_running = transition.handoff_done
             || transition.incoming_position > transition.plan.incoming_cue + 0.01;
@@ -3463,11 +3532,13 @@ impl App {
             } else {
                 self.mix_player.as_mut()
             };
-            if let Some(deck) = deck {
-                let _ =
-                    deck.set_mix_filters(retiring_filter.low_pass_hz, retiring_filter.high_pass_hz);
+            let applied = deck.is_some_and(|deck| {
+                deck.set_mix_filters(retiring_filter.low_pass_hz, retiring_filter.high_pass_hz)
+                    .is_ok()
+            });
+            if applied {
+                transition.last_retiring_filter = Some(retiring_filter);
             }
-            transition.last_retiring_filter = Some(retiring_filter);
         }
         let handoff_at = if beatmatched {
             transition.plan.bass_swap_fraction
@@ -3608,6 +3679,10 @@ impl App {
         }
         self.mix.retain_tracks(&keep);
         self.prepare_next_track(index + 1);
+        log_mix_event(&format!(
+            "handoff to {} at position {:.3} (outgoing retiring)",
+            plan.incoming_video_id, incoming_position,
+        ));
         true
     }
 
@@ -3619,6 +3694,12 @@ impl App {
         let Some(transition) = self.mix.transition.take() else {
             return;
         };
+        log_mix_event(&format!(
+            "blend finished at progress {:.3} (handoff_done={} stem={})",
+            transition.progress(),
+            transition.handoff_done,
+            transition.stem_active,
+        ));
         if transition.handoff_done {
             // The promoted deck may still carry a mid-blend gain or bass cut.
             self.restore_outgoing_deck();
@@ -3706,6 +3787,8 @@ impl App {
             .map(|transition| transition.plan.tempo_ratio);
         if self.mix.transition.is_some() {
             self.append_playback_diagnostic(reason.to_owned());
+        } else {
+            log_mix_event(&format!("abort: {reason}"));
         }
         self.restore_outgoing_deck();
         self.pending_soundproof_auto_skip = false;
@@ -4066,6 +4149,10 @@ impl App {
         if self.playback.diagnostics.last() == Some(&message) {
             return;
         }
+        // Mirror every diagnostic into the playback log. The UI list disappears
+        // when the app closes, but a transition problem is much easier to read
+        // next to the deck IPC lines.
+        log_mix_event(&message);
         self.playback.diagnostics.push(message.clone());
         if let Some(error) = &mut self.playback.error {
             error.push('\n');

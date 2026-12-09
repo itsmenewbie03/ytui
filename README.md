@@ -106,9 +106,9 @@ Once it opens, choose a home item or press `/`, type a search, and press `Enter`
 
 ### 🧰 Playback logs
 
-ytui writes one log per session under `~/.cache/ytui/logs/playback-<pid>.log`. Logs always include mpv lifecycle messages, stderr warnings, and command failures with the exact request ID and JSON that failed. Playback errors also print the log path. Older logs are pruned after seven days, and signed stream URLs are redacted.
+ytui writes one log per session under `~/.cache/ytui/logs/playback-<pid>.log`. Logs always include mpv lifecycle messages, stderr warnings, and command failures with the exact request ID and JSON that failed. Automix decisions are also recorded with a `mix` prefix: the plan, deck arming, the start offset, stem use, handoff, finish, and abort reasons. Playback errors print the log path. Older logs are pruned after seven days, and signed stream URLs are redacted.
 
-Set `YTUI_PLAYBACK_TRACE=1` before launching to record every mpv command and response. This is useful for diagnosing transitions but is intentionally off by default because the UI tick rate can produce many commands.
+Set `YTUI_PLAYBACK_TRACE=1` before launching to record every mpv command and response, including the per-tick filter traffic. It is intentionally off by default because the UI tick rate can produce many commands.
 
 ## 🔐 Optional Sign-In
 

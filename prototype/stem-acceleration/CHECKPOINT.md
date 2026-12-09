@@ -1,0 +1,22 @@
+# Stem acceleration prototype checkpoint
+
+This is throwaway prototype state. Every completed stage is checked before the next begins.
+
+- [x] Worktree created
+- [x] Hardware inventoried: i5-1135G7 + Iris Xe (Tiger Lake), 8 GiB shared RAM
+- [ ] User-local OpenVINO runtime extracted
+- [ ] OpenVINO reports CPU and GPU devices
+- [ ] Existing INT8 UMX-HQ model compatibility checked
+- [ ] Official UMX-HQ model exported with standard LSTM operations
+- [ ] 30-second reference clip prepared
+- [ ] CPU benchmark complete
+- [ ] GPU benchmark complete
+- [ ] Stem reconstruction complete
+- [ ] Findings recorded
+
+Safety limits:
+- Process one 30-second clip at a time.
+- Never run CPU and GPU benchmarks concurrently.
+- Use one inference request and one stream.
+- Write outputs to temporary files, then rename.
+- Record each completed result immediately.

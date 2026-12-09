@@ -14,6 +14,7 @@ use crate::mix::{
     MixFilter, MixKind, MixState, PreparedTrack, TempoRamp, TrackAnalysis, Transition,
     analyze_url_async, bass_swap_high_pass, blend_filters, blend_gains, equal_power_gains,
     filter_transition_filters, filter_transition_gains, plan_transition, prepare_track,
+    shaping_clash,
 };
 use crate::player::{MpvPlayer, PlayerEvent, StartOptions, copy_to_clipboard};
 use crate::scraper::ytmusic::{
@@ -3308,11 +3309,15 @@ impl App {
         let progress = transition.progress();
         let beatmatched = transition.plan.kind == MixKind::Beatmatched;
         let filtered = transition.plan.kind == MixKind::DjFilter;
-        let clash = if self.config.automix.vocal_separation {
-            transition.plan.vocal_overlap.clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        // The separated outgoing clip already handles the vocal clash, so do not
+        // also flatten the fader curve and close the filters for it. Otherwise
+        // the blend gets both vocal separation and the thin vocal-clash ride,
+        // which sounds muffled exactly when stems are in use.
+        let clash = shaping_clash(
+            self.config.automix.vocal_separation,
+            transition.stem_active,
+            transition.plan.vocal_overlap,
+        );
         let (outgoing_gain, incoming_gain) = match transition.plan.kind {
             MixKind::Beatmatched => {
                 blend_gains(progress, clash, transition.plan.bass_swap_fraction)

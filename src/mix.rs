@@ -1021,6 +1021,19 @@ fn bass_swap_fraction_for(
         })
 }
 
+/// The vocal-clash amount used for fader and filter shaping.
+///
+/// A separated outgoing clip has already dealt with the clash, so applying the
+/// vocal-clash ride on top would flatten the fader curve and close the filters
+/// a second time, leaving the blend thin and muffled.
+pub fn shaping_clash(vocal_separation: bool, stem_active: bool, vocal_overlap: f64) -> f64 {
+    if vocal_separation && !stem_active {
+        vocal_overlap.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
 /// Equal-power gains for the outgoing and incoming decks at `progress` (0..=1).
 pub fn equal_power_gains(progress: f64) -> (f64, f64) {
     let progress = progress.clamp(0.0, 1.0);
@@ -1861,6 +1874,17 @@ mod tests {
             let power = out * out + incoming * incoming;
             assert!((power - 1.0).abs() < 1e-9, "power at {progress}: {power}");
         }
+    }
+
+    #[test]
+    fn separated_stems_skip_the_vocal_clash_ride() {
+        // Normal Automix uses the measured clash to shape the blend.
+        assert_eq!(shaping_clash(true, false, 0.7), 0.7);
+        // Disabling vocal separation ignores it entirely.
+        assert_eq!(shaping_clash(false, false, 0.7), 0.0);
+        // Active stems already handled the clash, so no second shaping pass.
+        assert_eq!(shaping_clash(true, true, 0.7), 0.0);
+        assert_eq!(shaping_clash(true, false, 1.5), 1.0);
     }
 
     #[test]

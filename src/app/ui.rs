@@ -22,7 +22,7 @@ const MINIMAL_MINI_PLAYER_WIDTH: u16 = 56;
 /// The rich settings page stacks appearance, account and every playback toggle,
 /// so below this height the playback section is rendered as a scrolling list
 /// instead of being clipped.
-const FULL_SETTINGS_MIN_HEIGHT: u16 = 46;
+const FULL_SETTINGS_MIN_HEIGHT: u16 = 48;
 const INSTRUMENTAL_GAP_MS: u64 = 7_000;
 const INTERLUDE_START_DELAY_MS: u64 = 310;
 const INTERLUDE_END_LEAD_MS: u64 = 660;
@@ -425,7 +425,7 @@ impl App {
         if playback_header_y >= inner.bottom() {
             return;
         }
-        let playback_focused = is_focused && matches!(self.settings_row, 2..=10);
+        let playback_focused = is_focused && matches!(self.settings_row, 2..=11);
         let sponsorblock_focused = is_focused && self.settings_row == 2;
         let watch_history_focused = is_focused && self.settings_row == 3;
         let mini_player_focused = is_focused && self.settings_row == 4;
@@ -435,6 +435,7 @@ impl App {
         let automix_bars_focused = is_focused && self.settings_row == 8;
         let automix_bass_focused = is_focused && self.settings_row == 9;
         let automix_vocal_focused = is_focused && self.settings_row == 10;
+        let automix_stemmed_focused = is_focused && self.settings_row == 11;
         let playback_header = "PLAYBACK ";
         let playback_rule =
             "─".repeat(usize::from(inner.width).saturating_sub(playback_header.chars().count()));
@@ -730,7 +731,7 @@ impl App {
             Style::default().fg(Color::DarkGray),
         ));
         let vocal_status = if !self.config.automix.vocal_separation {
-            "Off · transitions never filter for vocals".to_owned()
+            "Off · vocal clashes use the normal blend".to_owned()
         } else if let Some(plan) = self.mix.plan.as_ref().or_else(|| {
             self.mix
                 .transition
@@ -758,7 +759,7 @@ impl App {
                 }),
             ),
             Span::styled(
-                "Separate overlapping vocals",
+                "Avoid overlapping vocals",
                 Style::default()
                     .fg(if automix_vocal_focused {
                         Color::White
@@ -770,6 +771,34 @@ impl App {
         ]));
         playback_lines.push(Line::styled(
             format!("{vocal_status}. [←] [→] [Enter] toggle"),
+            Style::default().fg(Color::DarkGray),
+        ));
+        playback_lines.push(Line::from(vec![
+            Span::styled(
+                if self.config.automix.stemmed_transitions {
+                    "● "
+                } else {
+                    "○ "
+                },
+                Style::default().fg(if automix_stemmed_focused {
+                    accent
+                } else {
+                    Color::DarkGray
+                }),
+            ),
+            Span::styled(
+                "Stemmed transitions (experimental)",
+                Style::default()
+                    .fg(if automix_stemmed_focused {
+                        Color::White
+                    } else {
+                        Color::Gray
+                    })
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        playback_lines.push(Line::styled(
+            "Separates transition regions; any failure uses normal Automix. [←] [→] [Enter] toggle",
             Style::default().fg(Color::DarkGray),
         ));
         frame.render_widget(
@@ -880,8 +909,19 @@ impl App {
                     "○"
                 }
                 .to_owned(),
-                "Separate overlapping vocals".to_owned(),
+                "Avoid overlapping vocals".to_owned(),
                 "Filter a vocal clash instead of stacking both leads. [←] [→] [Enter] toggle"
+                    .to_owned(),
+            ),
+            (
+                if self.config.automix.stemmed_transitions {
+                    "●"
+                } else {
+                    "○"
+                }
+                .to_owned(),
+                "Stemmed transitions (experimental)".to_owned(),
+                "Separate overlap regions; failures use normal Automix. [←] [→] [Enter] toggle"
                     .to_owned(),
             ),
         ];

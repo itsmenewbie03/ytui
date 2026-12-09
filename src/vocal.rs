@@ -161,8 +161,8 @@ fn reflect(index: isize, length: isize) -> usize {
 }
 
 struct VocalModel {
-    // ONNX Runtime allows only one environment per process; keep it alive with
-    // the session that was built from it.
+    // Keep a clone alive with the session that was built from the process-wide
+    // environment shared by every analysis model.
     _environment: ort::environment::Environment,
     session: Mutex<ort::session::Session>,
 }
@@ -197,9 +197,7 @@ impl VocalModel {
             );
         }
         let path = ensure_model()?;
-        let environment = ort::init()
-            .build()
-            .map_err(|error| format!("could not start ONNX Runtime: {error}"))?;
+        let environment = crate::onnx::environment()?;
         let session = ort::session::Session::builder(&environment)
             .map_err(|error| format!("could not configure ONNX Runtime: {error}"))?
             .with_optimization_level(ort::session::builder::GraphOptimizationLevel::Level3)

@@ -50,6 +50,9 @@ pub struct AutomixConfig {
     pub bass_swap: bool,
     pub tempo_ramp_seconds: u8,
     pub vocal_separation: bool,
+    /// Reconstruct vocal/instrumental stems for the overlap. Expensive and
+    /// deliberately opt-in; normal Automix remains the fallback.
+    pub stemmed_transitions: bool,
 }
 
 impl Default for AutomixConfig {
@@ -61,6 +64,7 @@ impl Default for AutomixConfig {
             bass_swap: true,
             tempo_ramp_seconds: 10,
             vocal_separation: true,
+            stemmed_transitions: false,
         }
     }
 }
@@ -484,6 +488,7 @@ mod tests {
         assert_eq!(config.automix.blend_bars, 16);
         assert!(config.automix.bass_swap);
         assert!(config.automix.vocal_separation);
+        assert!(!config.automix.stemmed_transitions);
         assert_eq!(config.automix.fallback_seconds, 12);
         assert_eq!(config.automix.tempo_ramp_seconds, 10);
     }

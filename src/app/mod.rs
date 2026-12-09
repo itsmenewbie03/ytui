@@ -26,6 +26,7 @@ use crate::soundproof::{
 };
 use crate::spectrum::{SPECTRUM_BANDS, SpectrumCapture};
 use crate::sponsorblock::{Segment, SponsorBlockClient, skip_target};
+use crate::stem::{self, StemTransition};
 use color_eyre::eyre::{Context, Result};
 use crossterm::{
     event::{self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind},
@@ -44,6 +45,9 @@ const SPINNER_FRAMES: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "�
 const WATCH_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 const AUTO_SKIP_TIMEOUT: Duration = Duration::from_secs(5);
 const AUTO_SKIP_REPEAT_GUARD: Duration = Duration::from_secs(2);
+/// Below this fraction of shared vocal activity a separated clip is not worth
+/// the CPU time; the normal transition already avoids shaping for a clash.
+const STEM_MIN_CLASH: f64 = 0.05;
 const DEFAULT_ACCENT: usize = 10;
 const SETTINGS_ACCENT_ROW: usize = 0;
 const SETTINGS_ACCOUNT_ROW: usize = 1;
@@ -56,7 +60,8 @@ const SETTINGS_AUTOMIX_ENABLED_ROW: usize = 7;
 const SETTINGS_AUTOMIX_BARS_ROW: usize = 8;
 const SETTINGS_AUTOMIX_BASS_ROW: usize = 9;
 const SETTINGS_AUTOMIX_VOCAL_ROW: usize = 10;
-const SETTINGS_ROW_MAX: usize = SETTINGS_AUTOMIX_VOCAL_ROW;
+const SETTINGS_AUTOMIX_STEMMED_ROW: usize = 11;
+const SETTINGS_ROW_MAX: usize = SETTINGS_AUTOMIX_STEMMED_ROW;
 const ACCENT_COLORS: [AccentColor; 14] = [
     AccentColor::new("Rosewater", 0xf5, 0xe0, 0xdc),
     AccentColor::new("Flamingo", 0xf2, 0xcd, 0xcd),
@@ -132,6 +137,11 @@ enum MixMessage {
     Prepared {
         video_id: String,
         result: Result<PreparedTrack, String>,
+    },
+    Stems {
+        outgoing_video_id: String,
+        incoming_video_id: String,
+        result: Result<StemTransition, String>,
     },
 }
 
@@ -263,6 +273,7 @@ struct App {
     _spectrum: Option<SpectrumCapture>,
     spectrum_events: Option<Receiver<[f32; SPECTRUM_BANDS]>>,
     mix_player: Option<MpvPlayer>,
+    stem_player: Option<MpvPlayer>,
     mix_tx: Sender<MixMessage>,
     mix_rx: Receiver<MixMessage>,
     mix: MixState,
@@ -412,6 +423,7 @@ impl App {
             _spectrum: spectrum,
             spectrum_events,
             mix_player: None,
+            stem_player: None,
             mix_tx,
             mix_rx,
             mix: MixState::default(),
@@ -437,6 +449,7 @@ impl App {
         // Drop the mpv decks first so playback stops immediately.
         self.player = None;
         self.mix_player = None;
+        self.stem_player = None;
         // Analysis runs on Tokio's blocking pool and can take minutes. Runtime
         // teardown would normally wait for it, holding the process open (and the
         // mpv decks alive), so detach the work and return promptly. Any remaining
@@ -665,6 +678,8 @@ impl App {
                                 self.toggle_automix_bass_swap();
                             } else if self.settings_row == SETTINGS_AUTOMIX_VOCAL_ROW {
                                 self.toggle_automix_vocal_separation();
+                            } else if self.settings_row == SETTINGS_AUTOMIX_STEMMED_ROW {
+                                self.toggle_stemmed_transitions();
                             } else {
                                 self.focus = Focus::Nav;
                             }
@@ -739,6 +754,12 @@ impl App {
                                 && self.settings_row == SETTINGS_AUTOMIX_VOCAL_ROW =>
                         {
                             self.toggle_automix_vocal_separation();
+                        }
+                        KeyCode::Right | KeyCode::Char('l')
+                            if self.is_settings()
+                                && self.settings_row == SETTINGS_AUTOMIX_STEMMED_ROW =>
+                        {
+                            self.toggle_stemmed_transitions();
                         }
                         KeyCode::Left | KeyCode::Char('h') => self.focus = Focus::Nav,
                         KeyCode::Up | KeyCode::Char('k') if self.is_home_list() => {
@@ -845,6 +866,12 @@ impl App {
                                 && self.settings_row == SETTINGS_AUTOMIX_VOCAL_ROW =>
                         {
                             self.toggle_automix_vocal_separation();
+                        }
+                        KeyCode::Enter
+                            if self.is_settings()
+                                && self.settings_row == SETTINGS_AUTOMIX_STEMMED_ROW =>
+                        {
+                            self.toggle_stemmed_transitions();
                         }
                         KeyCode::Enter
                             if self.is_settings()
@@ -1678,12 +1705,62 @@ impl App {
         if let Err(error) = self.config.save() {
             self.notification = Some(Notification::warning("Config not saved", error));
         }
+        if self.config.automix.vocal_separation {
+            self.maybe_prepare_stems();
+        } else {
+            self.disable_stems_now();
+        }
         let message = if self.config.automix.vocal_separation {
             "Vocal separation enabled."
         } else {
             "Vocal separation disabled."
         };
         self.notification = Some(Notification::info("Automix", message));
+    }
+
+    fn toggle_stemmed_transitions(&mut self) {
+        let enabled = !self.config.automix.stemmed_transitions;
+        self.config.automix.stemmed_transitions = enabled;
+        if let Err(error) = self.config.save() {
+            self.notification = Some(Notification::warning("Config not saved", error));
+        }
+        if enabled {
+            self.mix.stem_failed.clear();
+            self.mix.plan = None;
+            self.mix.stems = None;
+            self.maybe_plan_mix();
+        } else {
+            self.disable_stems_now();
+        }
+        let message = if enabled {
+            "Experimental stemmed transitions enabled."
+        } else {
+            "Stemmed transitions disabled."
+        };
+        self.notification = Some(Notification::info("Automix", message));
+    }
+
+    /// Stops using a separated outgoing clip immediately, restoring the normal
+    /// outgoing deck from the current point in the blend.
+    fn disable_stems_now(&mut self) {
+        self.mix.stems = None;
+        self.stem_player = None;
+        let Some(transition) = &mut self.mix.transition else {
+            return;
+        };
+        if !transition.stem_active {
+            return;
+        }
+        transition.stem_active = false;
+        transition.stem_loaded = false;
+        if transition.handoff_done {
+            transition.last_retiring_filter = None;
+        } else {
+            transition.last_active_filter = None;
+        }
+        self.append_playback_diagnostic(
+            "Stemmed transitions disabled; continuing with normal Automix.".to_owned(),
+        );
     }
 
     fn soundproof_policy(&self) -> AiDetectionPolicy {
@@ -2451,6 +2528,11 @@ impl App {
             .as_mut()
             .map(|secondary| secondary.set_paused(true).is_ok())
             .unwrap_or(true);
+        let paused_stem = self
+            .stem_player
+            .as_mut()
+            .map(|deck| deck.set_paused(true).is_ok())
+            .unwrap_or(true);
         if let Err(error) = player.set_paused(true) {
             self.playback_error(format!("Could not pause: {error}"));
         } else {
@@ -2467,6 +2549,9 @@ impl App {
                     "Could not pause the second Automix deck.".to_owned(),
                 );
             }
+            if !paused_stem {
+                self.append_playback_diagnostic("Could not pause the stem deck.".to_owned());
+            }
         }
     }
 
@@ -2477,6 +2562,11 @@ impl App {
                 .transition
                 .as_ref()
                 .is_some_and(Transition::is_started);
+            let resume_stem = self
+                .mix
+                .transition
+                .as_ref()
+                .is_some_and(|transition| transition.is_started() && transition.stem_active);
             let Some(player) = self.player.as_mut() else {
                 return;
             };
@@ -2485,6 +2575,9 @@ impl App {
             } else {
                 if resume_secondary && let Some(secondary) = self.mix_player.as_mut() {
                     let _ = secondary.set_paused(false);
+                }
+                if resume_stem && let Some(stem) = self.stem_player.as_mut() {
+                    let _ = stem.set_paused(false);
                 }
                 if let Some(transition) = &mut self.mix.transition {
                     transition.resume();
@@ -2754,6 +2847,7 @@ impl App {
         };
         let Some(next) = self.playback.queue.get(index + 1).cloned() else {
             self.mix.plan = None;
+            self.mix.stems = None;
             return;
         };
         if self.mix.plan.as_ref().is_some_and(|plan| {
@@ -2767,6 +2861,7 @@ impl App {
             .contains(&(current.video_id.clone(), next.video_id.clone()))
         {
             self.mix.plan = None;
+            self.mix.stems = None;
             return;
         }
         let Some(outgoing) = self.mix.analysis(&current.video_id) else {
@@ -2776,7 +2871,7 @@ impl App {
             return;
         };
         let duration = self.playback.duration.max(outgoing.duration).max(1.0);
-        self.mix.plan = plan_transition(
+        let plan = plan_transition(
             &current.video_id,
             &outgoing,
             duration,
@@ -2785,6 +2880,57 @@ impl App {
             u32::from(self.config.automix.blend_bars.max(1)),
             f64::from(self.config.automix.fallback_seconds.max(2)),
         );
+        if self
+            .mix
+            .stems
+            .as_ref()
+            .is_some_and(|stems| plan.as_ref().is_none_or(|plan| !stems.matches_plan(plan)))
+        {
+            self.mix.stems = None;
+        }
+        self.mix.plan = plan;
+        self.maybe_prepare_stems();
+    }
+
+    fn stem_eligible(&self, plan: &crate::mix::MixPlan) -> bool {
+        self.config.automix.stemmed_transitions
+            && self.config.automix.vocal_separation
+            && plan.vocal_overlap >= STEM_MIN_CLASH
+    }
+
+    fn maybe_prepare_stems(&mut self) {
+        let Some(plan) = self.mix.plan.clone() else {
+            return;
+        };
+        if !self.stem_eligible(&plan) || self.mix.stem_for(&plan).is_some() {
+            return;
+        }
+        if self
+            .playback
+            .track
+            .as_ref()
+            .map(|track| track.video_id.as_str())
+            != Some(plan.outgoing_video_id.as_str())
+        {
+            return;
+        }
+        let Some(url) = self.playback.stream_url.clone() else {
+            return;
+        };
+        if !self.mix.mark_stem_pending(&plan) {
+            return;
+        }
+        let sender = self.mix_tx.clone();
+        let outgoing_video_id = plan.outgoing_video_id.clone();
+        let incoming_video_id = plan.incoming_video_id.clone();
+        self.runtime().spawn(async move {
+            let result = stem::prepare_transition_async(url, plan).await;
+            let _ = sender.send(MixMessage::Stems {
+                outgoing_video_id,
+                incoming_video_id,
+                result,
+            });
+        });
     }
 
     fn poll_mix(&mut self) {
@@ -2815,6 +2961,33 @@ impl App {
                             "Automix could not prepare the next track: {error}"
                         )),
                     }
+                }
+                MixMessage::Stems {
+                    outgoing_video_id,
+                    incoming_video_id,
+                    result,
+                } => {
+                    self.mix
+                        .finish_stem_pending(&outgoing_video_id, &incoming_video_id);
+                    match result {
+                        Ok(stems) => {
+                            if self
+                                .mix
+                                .plan
+                                .as_ref()
+                                .is_some_and(|plan| stems.matches_plan(plan))
+                            {
+                                self.mix.stems = Some(stems);
+                            }
+                        }
+                        Err(error) => {
+                            self.mix.fail_stems(outgoing_video_id, incoming_video_id);
+                            self.append_playback_diagnostic(format!(
+                                "Stemmed transition unavailable; using normal Automix: {error}"
+                            ));
+                        }
+                    }
+                    self.maybe_prepare_stems();
                 }
             }
         }
@@ -2878,6 +3051,71 @@ impl App {
                 PlayerEvent::Duration(_) | PlayerEvent::Paused(_) | PlayerEvent::Diagnostic(_) => {}
             }
         }
+        self.poll_stem_events();
+    }
+
+    fn poll_stem_events(&mut self) {
+        while let Some(event) = self
+            .stem_player
+            .as_ref()
+            .and_then(|deck| deck.try_recv().ok())
+        {
+            match event {
+                PlayerEvent::FileLoaded => {
+                    if let Some(transition) = &mut self.mix.transition {
+                        transition.stem_loaded = true;
+                    }
+                }
+                PlayerEvent::EndOfFile => {
+                    let finished = self
+                        .mix
+                        .transition
+                        .as_ref()
+                        .is_some_and(|transition| transition.progress() >= 0.98);
+                    if !finished {
+                        self.abort_stem("Stem deck ended early.");
+                    }
+                    break;
+                }
+                PlayerEvent::Error(error) => {
+                    self.abort_stem(&format!("Stem deck failed: {error}"));
+                    break;
+                }
+                PlayerEvent::Position(_)
+                | PlayerEvent::Seeked(_)
+                | PlayerEvent::Duration(_)
+                | PlayerEvent::Paused(_)
+                | PlayerEvent::Diagnostic(_) => {}
+            }
+        }
+    }
+
+    /// Drops the separated outgoing deck and lets the normal decks carry the
+    /// rest of the transition from wherever the blend currently is.
+    fn abort_stem(&mut self, reason: &str) {
+        self.stem_player = None;
+        let failed_pair = self.mix.transition.as_ref().map(|transition| {
+            (
+                transition.plan.outgoing_video_id.clone(),
+                transition.plan.incoming_video_id.clone(),
+            )
+        });
+        if let Some(transition) = &mut self.mix.transition
+            && transition.stem_active
+        {
+            transition.stem_active = false;
+            transition.stem_loaded = false;
+            if transition.handoff_done {
+                transition.last_retiring_filter = None;
+            } else {
+                transition.last_active_filter = None;
+            }
+        }
+        if let Some((outgoing, incoming)) = failed_pair {
+            self.mix.fail_stems(outgoing, incoming);
+        }
+        self.mix.stems = None;
+        self.append_playback_diagnostic(format!("{reason} Continuing with normal Automix."));
     }
 
     fn try_start_mix(&mut self) {
@@ -2923,10 +3161,26 @@ impl App {
             volume: Some(0.0),
             speed: Some(plan.tempo_ratio),
         };
+        let stem = if self.mix.tempo_ramp.is_none() && self.stem_eligible(&plan) {
+            self.mix.stem_for(&plan)
+        } else {
+            None
+        };
         match MpvPlayer::start_with(&prepared.stream.url, options) {
             Ok(player) => {
                 self.mix_player = Some(player);
-                self.mix.transition = Some(Transition::new(plan));
+                self.mix.transition = Some(Transition::new(plan.clone()));
+                if let Some(stems) = stem
+                    && let Err(error) = self.start_stem_deck(&stems)
+                {
+                    self.mix.fail_stems(
+                        plan.outgoing_video_id.clone(),
+                        plan.incoming_video_id.clone(),
+                    );
+                    self.append_playback_diagnostic(format!(
+                        "Stemmed transition unavailable; using normal Automix: {error}"
+                    ));
+                }
             }
             Err(error) => {
                 self.append_playback_diagnostic(format!(
@@ -2938,6 +3192,29 @@ impl App {
                 self.mix.plan = None;
             }
         }
+    }
+
+    /// Starts the separated outgoing clip paused so it is loaded before the
+    /// blend begins. Its gain and filters are driven with the normal outgoing
+    /// deck's values; the normal deck stays muted as a fallback.
+    fn start_stem_deck(&mut self, stems: &StemTransition) -> Result<(), String> {
+        if !stems.path.is_file() {
+            return Err("the prepared stem clip is missing".to_owned());
+        }
+        let options = StartOptions {
+            start_seconds: Some(0.0),
+            paused: true,
+            volume: Some(0.0),
+            speed: Some(1.0),
+        };
+        let player = MpvPlayer::start_with(&stems.path.display().to_string(), options)
+            .map_err(|error| format!("could not arm the stem deck: {error}"))?;
+        self.stem_player = Some(player);
+        if let Some(transition) = &mut self.mix.transition {
+            transition.stem_active = true;
+            transition.stem_loaded = false;
+        }
+        Ok(())
     }
 
     fn drive_mix(&mut self) {
@@ -2998,6 +3275,29 @@ impl App {
                 ));
                 return;
             }
+            if transition.stem_active {
+                if !transition.stem_loaded {
+                    transition.stem_active = false;
+                    self.stem_player = None;
+                    transition.last_active_filter = None;
+                    self.append_playback_diagnostic(
+                        "Stemmed transition was not ready; continuing with normal Automix."
+                            .to_owned(),
+                    );
+                } else if let Some(deck) = self.stem_player.as_mut() {
+                    if let Err(error) = deck.set_paused(false) {
+                        transition.stem_active = false;
+                        self.stem_player = None;
+                        transition.last_active_filter = None;
+                        self.append_playback_diagnostic(format!(
+                            "Stemmed transition could not start; continuing with normal Automix: {error}"
+                        ));
+                    }
+                } else {
+                    transition.stem_active = false;
+                    transition.last_active_filter = None;
+                }
+            }
             let now = Instant::now();
             transition.started_at = Some(now);
             transition.begin_phase_lock(now);
@@ -3027,11 +3327,35 @@ impl App {
         } else {
             (outgoing_gain, incoming_gain)
         };
-        if let Some(deck) = self.player.as_mut() {
-            let _ = deck.set_volume(active_gain * 100.0);
-        }
-        if let Some(deck) = self.mix_player.as_mut() {
-            let _ = deck.set_volume(retiring_gain * 100.0);
+        if transition.stem_active {
+            if transition.handoff_done {
+                if let Some(deck) = self.player.as_mut() {
+                    let _ = deck.set_volume(active_gain * 100.0);
+                }
+                if let Some(deck) = self.mix_player.as_mut() {
+                    let _ = deck.set_volume(0.0);
+                }
+                if let Some(deck) = self.stem_player.as_mut() {
+                    let _ = deck.set_volume(retiring_gain * 100.0);
+                }
+            } else {
+                if let Some(deck) = self.player.as_mut() {
+                    let _ = deck.set_volume(0.0);
+                }
+                if let Some(deck) = self.mix_player.as_mut() {
+                    let _ = deck.set_volume(retiring_gain * 100.0);
+                }
+                if let Some(deck) = self.stem_player.as_mut() {
+                    let _ = deck.set_volume(active_gain * 100.0);
+                }
+            }
+        } else {
+            if let Some(deck) = self.player.as_mut() {
+                let _ = deck.set_volume(active_gain * 100.0);
+            }
+            if let Some(deck) = self.mix_player.as_mut() {
+                let _ = deck.set_volume(retiring_gain * 100.0);
+            }
         }
 
         // A beat-matched blend is shaped by filters as well as faders: the
@@ -3078,7 +3402,12 @@ impl App {
             .last_active_filter
             .is_none_or(|previous| previous.differs_from(active_filter))
         {
-            if let Some(deck) = self.player.as_mut() {
+            let deck = if transition.stem_active && !transition.handoff_done {
+                self.stem_player.as_mut()
+            } else {
+                self.player.as_mut()
+            };
+            if let Some(deck) = deck {
                 let _ = deck.set_mix_filters(active_filter.low_pass_hz, active_filter.high_pass_hz);
             }
             transition.last_active_filter = Some(active_filter);
@@ -3090,7 +3419,12 @@ impl App {
                 .last_retiring_filter
                 .is_none_or(|previous| previous.differs_from(retiring_filter))
         {
-            if let Some(deck) = self.mix_player.as_mut() {
+            let deck = if transition.stem_active && transition.handoff_done {
+                self.stem_player.as_mut()
+            } else {
+                self.mix_player.as_mut()
+            };
+            if let Some(deck) = deck {
                 let _ =
                     deck.set_mix_filters(retiring_filter.low_pass_hz, retiring_filter.high_pass_hz);
             }
@@ -3240,6 +3574,8 @@ impl App {
 
     fn finish_mix(&mut self) {
         self.mix_player = None;
+        self.stem_player = None;
+        self.mix.stems = None;
         self.mix.plan = None;
         let Some(transition) = self.mix.transition.take() else {
             return;
@@ -3317,6 +3653,7 @@ impl App {
         }
         self.pending_soundproof_auto_skip = false;
         self.mix_player = None;
+        self.stem_player = None;
         self.mix.transition = None;
         self.mix.plan = None;
     }
@@ -3334,6 +3671,7 @@ impl App {
         self.restore_outgoing_deck();
         self.pending_soundproof_auto_skip = false;
         self.mix_player = None;
+        self.stem_player = None;
         self.mix.transition = None;
         self.mix.plan = None;
         if let Some(ratio) = handed_off {

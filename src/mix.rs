@@ -5,6 +5,7 @@
 //! AGPL-3.0, so none of its code is copied here.
 
 use crate::scraper::ytmusic::{WatchTracking, YTMusic};
+use crate::stem::StemTransition;
 use crate::vocal::{self, VOCAL_ACTIVE_THRESHOLD, VocalCurve};
 use serde::{Deserialize, Serialize};
 use std::os::unix::process::CommandExt;
@@ -1200,6 +1201,10 @@ pub struct Transition {
     pub started_at: Option<Instant>,
     pub handoff_done: bool,
     pub incoming_position: f64,
+    /// The outgoing audio is coming from a prepared stem clip instead of `player`.
+    pub stem_active: bool,
+    /// The stem clip has loaded and may be started at the mix start.
+    pub stem_loaded: bool,
     /// Filter last sent to the active wall-clock deck (`self.player`).
     pub last_active_filter: Option<MixFilter>,
     /// Filter last sent to the retiring deck (`self.mix_player`).
@@ -1223,6 +1228,8 @@ impl Transition {
             incoming_loaded: false,
             started_at: None,
             handoff_done: false,
+            stem_active: false,
+            stem_loaded: false,
             // Both decks are spawned with a neutral graph. Recording that here
             // keeps the first tick from resending it before the graph is ready.
             last_active_filter: Some(MixFilter::neutral()),
@@ -1407,6 +1414,11 @@ pub struct MixState {
     pub pending: HashSet<String>,
     /// Track pairs whose incoming deck could not be armed, so we stop retrying them.
     pub failed_plans: HashSet<(String, String)>,
+    /// Prepared vocal-safe outgoing clips, keyed by the transition they belong to.
+    pub stems: Option<StemTransition>,
+    pub stem_pending: Option<(String, String)>,
+    /// Track pairs whose stem preparation failed, so normal Automix is used.
+    pub stem_failed: HashSet<(String, String)>,
     pub plan: Option<MixPlan>,
     pub transition: Option<Transition>,
     pub tempo_ramp: Option<TempoRamp>,
@@ -1419,6 +1431,48 @@ impl MixState {
 
     pub fn prepared_track(&self, video_id: &str) -> Option<PreparedTrack> {
         self.prepared.get(video_id).cloned()
+    }
+
+    pub fn stem_for(&self, plan: &MixPlan) -> Option<StemTransition> {
+        self.stems
+            .as_ref()
+            .filter(|stems| stems.matches_plan(plan))
+            .cloned()
+    }
+
+    pub fn mark_stem_pending(&mut self, plan: &MixPlan) -> bool {
+        let pair = (
+            plan.outgoing_video_id.clone(),
+            plan.incoming_video_id.clone(),
+        );
+        if self.stem_pending.is_some() || self.stem_failed.contains(&pair) {
+            return false;
+        }
+        self.stem_pending = Some(pair);
+        true
+    }
+
+    pub fn finish_stem_pending(&mut self, outgoing_video_id: &str, incoming_video_id: &str) {
+        if self
+            .stem_pending
+            .as_ref()
+            .is_some_and(|(outgoing, incoming)| {
+                outgoing == outgoing_video_id && incoming == incoming_video_id
+            })
+        {
+            self.stem_pending = None;
+        }
+    }
+
+    pub fn fail_stems(&mut self, outgoing_video_id: String, incoming_video_id: String) {
+        if self.stems.as_ref().is_some_and(|stems| {
+            stems.outgoing_video_id == outgoing_video_id
+                && stems.incoming_video_id == incoming_video_id
+        }) {
+            self.stems = None;
+        }
+        self.stem_failed
+            .insert((outgoing_video_id, incoming_video_id));
     }
 
     pub fn mark_pending(&mut self, video_id: String) -> bool {
@@ -1445,6 +1499,13 @@ impl MixState {
         self.prepared.retain(|video_id, _| wanted(video_id));
         self.cache.retain(|video_id, _| wanted(video_id));
         self.failed_plans
+            .retain(|(outgoing, incoming)| wanted(outgoing) || wanted(incoming));
+        if self.stems.as_ref().is_some_and(|stems| {
+            !wanted(&stems.outgoing_video_id) || !wanted(&stems.incoming_video_id)
+        }) {
+            self.stems = None;
+        }
+        self.stem_failed
             .retain(|(outgoing, incoming)| wanted(outgoing) || wanted(incoming));
     }
 }
@@ -1956,6 +2017,41 @@ mod tests {
         transition.resume();
         assert!(transition.elapsed().as_secs_f64() >= 2.0);
         assert!(transition.elapsed().as_secs_f64() < 2.5);
+    }
+
+    #[test]
+    fn stem_pending_is_single_flight_and_failures_are_sticky() {
+        let outgoing = analysis(120.0, 0.8, 240.0);
+        let incoming = analysis(128.0, 0.8, 240.0);
+        let plan =
+            plan_transition("out", &outgoing, 240.0, "in", &incoming, 8, 12.0).expect("plan");
+        let mut state = MixState::default();
+        assert!(state.mark_stem_pending(&plan));
+        // A second preparation for the same pair is refused while one runs.
+        assert!(!state.mark_stem_pending(&plan));
+        state.finish_stem_pending("out", "in");
+        state.fail_stems("out".to_owned(), "in".to_owned());
+        // A failed pair is never retried for the rest of its session lifetime.
+        assert!(!state.mark_stem_pending(&plan));
+        assert!(
+            state
+                .stem_failed
+                .contains(&("out".to_owned(), "in".to_owned()))
+        );
+    }
+
+    #[test]
+    fn retaining_tracks_drops_stale_stem_failures() {
+        let mut state = MixState::default();
+        state.fail_stems("old".to_owned(), "older".to_owned());
+        state.fail_stems("keep".to_owned(), "kept".to_owned());
+        state.retain_tracks(&["keep".to_owned(), "kept".to_owned()]);
+        assert_eq!(state.stem_failed.len(), 1);
+        assert!(
+            state
+                .stem_failed
+                .contains(&("keep".to_owned(), "kept".to_owned()))
+        );
     }
 
     #[test]

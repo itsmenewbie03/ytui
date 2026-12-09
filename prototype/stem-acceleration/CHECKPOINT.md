@@ -4,8 +4,8 @@ This is throwaway prototype state. Every completed stage is checked before the n
 
 - [x] Worktree created
 - [x] Hardware inventoried: i5-1135G7 + Iris Xe (Tiger Lake), 8 GiB shared RAM
-- [ ] User-local OpenVINO runtime extracted
-- [ ] OpenVINO reports CPU and GPU devices
+- [x] User-local OpenVINO runtime extracted
+- [x] OpenVINO reports CPU and GPU devices (`Intel(R) Iris(R) Xe Graphics (iGPU)`)
 - [ ] Existing INT8 UMX-HQ model compatibility checked
 - [ ] Official UMX-HQ model exported with standard LSTM operations
 - [ ] 30-second reference clip prepared

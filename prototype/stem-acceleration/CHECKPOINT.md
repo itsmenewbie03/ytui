@@ -13,6 +13,10 @@ This is throwaway prototype state. Every completed stage is checked before the n
 - [x] GPU benchmark complete (rejected: slower, divergent output, teardown SIGSEGV)
 - [x] Stem reconstruction complete
 - [x] Findings recorded
+- [x] Cleaner MDX-Net candidate selected and checksum verified
+- [x] MDX-Net CPU reconstruction completed under timeout
+- [ ] MDX-Net listening evaluation completed
+- [ ] MDX-Net weight provenance and redistribution license verified
 
 Safety limits:
 - Process one 30-second clip at a time.

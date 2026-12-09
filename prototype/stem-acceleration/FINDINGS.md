@@ -55,6 +55,40 @@ and artifacts, but the reconstruction pipeline and performance are viable.
    later, but GPU support is not required: CPU performance already exceeds the
    preparation target by a wide margin.
 
+## Higher-quality candidate: MDX-Net Inst HQ 5
+
+UMX-HQ passed the performance test but failed the user's listening test. The
+next bounded experiment used `UVR-MDX-NET-Inst_HQ_5.onnx`, a two-stem MDX-Net
+model distributed by the public UVR model repository and mirrored by
+python-audio-separator.
+
+- Size: 59,074,342 bytes (56.3 MiB)
+- SHA-256: `811cb24095d865763752310848b7ec86aeede0626cb05749ab35350e46897000`
+- UVR tail MD5: `cb790d0c913647ced70fc6b38f5bea1a`
+- Contract: FFT 5120, hop 1024, 2560 frequency bins, 256 frames
+- Target: instrumental; compensation 1.01
+- Published median MUSDB scores: vocals 8.69 dB SDR, instrumental 15.30 dB SDR
+
+The prototype reproduces UVR's preprocessing and overlap-add pipeline directly
+with NumPy and OpenVINO, avoiding a PyTorch installation.
+
+| Reference | Duration | Total processing | Real-time factor | Peak RSS | Chunks |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Vocal music excerpt | 25.0 s | 26.60 s | 1.064x | 1.83 GiB | 7 |
+
+Model inference accounted for 22.92 seconds. The run used two CPU threads, did
+not swap, and completed beneath its five-minute timeout. Vocal and instrumental
+outputs recombine to the untouched mixture at 166.1 dB floating-point SNR.
+The original excerpt already contains full-scale PCM samples; the recombined
+output has the same full-scale sample counts, so the prototype introduced no
+additional clipping in the recombination.
+
+Listening evaluation is required before preferring MDX over UMX-HQ. This model
+is about 20x slower and 3.6x heavier in peak memory. Its weights are publicly
+downloadable, but an explicit weight redistribution license has not yet been
+located; it must not be bundled with ytui until provenance and redistribution
+rights are verified.
+
 ## Durable artifacts
 
 Generated audio and raw JSON results are intentionally ignored by Git and live

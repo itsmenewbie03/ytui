@@ -1586,12 +1586,17 @@ impl App {
         }
         if let Some(transition) = &self.mix.transition {
             let bpms = transition.plan.tempo_label();
+            let stem = if transition.stem_active {
+                "STEM · "
+            } else {
+                ""
+            };
             return Some(match transition.plan.kind {
                 MixKind::Beatmatched => {
-                    format!("MIX {} bars · {bpms}", transition.plan.bars)
+                    format!("MIX {stem}{} bars · {bpms}", transition.plan.bars)
                 }
-                MixKind::DjFilter => format!("MIX filter handoff · {bpms}"),
-                MixKind::Crossfade => format!("MIX crossfade · {bpms}"),
+                MixKind::DjFilter => format!("MIX {stem}filter handoff · {bpms}"),
+                MixKind::Crossfade => format!("MIX {stem}crossfade · {bpms}"),
             });
         }
         let track = self.playback.track.as_ref()?;

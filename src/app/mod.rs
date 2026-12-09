@@ -49,6 +49,8 @@ const AUTO_SKIP_REPEAT_GUARD: Duration = Duration::from_secs(2);
 /// Below this fraction of shared vocal activity a separated clip is not worth
 /// the CPU time; the normal transition already avoids shaping for a clash.
 const STEM_MIN_CLASH: f64 = 0.05;
+/// Offsets below this are inaudible; seeking for them costs an IPC round trip.
+const TRANSITION_ALIGN_EPSILON: f64 = 0.02;
 const DEFAULT_ACCENT: usize = 10;
 const SETTINGS_ACCENT_ROW: usize = 0;
 const SETTINGS_ACCOUNT_ROW: usize = 1;
@@ -3136,7 +3138,8 @@ impl App {
         {
             return;
         }
-        if self.playback.position < plan.preload_at() {
+        if self.playback.position < plan.preload_at() || plan.blend_finished(self.playback.position)
+        {
             return;
         }
         let Some(index) = self.playback.queue_index else {
@@ -3267,6 +3270,25 @@ impl App {
                 self.mix.transition = Some(transition);
                 return;
             }
+            if transition.plan.blend_finished(self.playback.position) {
+                // Waiting for a slow incoming deck can outlast the overlap.
+                self.mix.transition = Some(transition);
+                self.abort_transition("Automix missed the blend window.");
+                return;
+            }
+            // The UI notices `mix_start` on its next tick, and a seek can land
+            // anywhere inside the blend. Line both decks up with the offset
+            // playback has already reached; otherwise the top of the stem clip
+            // (and the incoming cue) replays, which sounds like a repeated beat.
+            let offset = transition.plan.start_offset(self.playback.position);
+            let aligned = offset > TRANSITION_ALIGN_EPSILON;
+            if aligned {
+                let incoming = transition.plan.incoming_position_at(offset);
+                if let Some(deck) = self.mix_player.as_mut() {
+                    let _ = deck.seek_absolute(incoming);
+                }
+                transition.incoming_position = incoming;
+            }
             if let Some(deck) = self.mix_player.as_mut()
                 && let Err(error) = deck.set_paused(false)
             {
@@ -3286,7 +3308,14 @@ impl App {
                             .to_owned(),
                     );
                 } else if let Some(deck) = self.stem_player.as_mut() {
-                    if let Err(error) = deck.set_paused(false) {
+                    if aligned && let Err(error) = deck.seek_absolute(offset) {
+                        transition.stem_active = false;
+                        self.stem_player = None;
+                        transition.last_active_filter = None;
+                        self.append_playback_diagnostic(format!(
+                            "Stemmed transition could not be aligned; continuing with normal Automix: {error}"
+                        ));
+                    } else if let Err(error) = deck.set_paused(false) {
                         transition.stem_active = false;
                         self.stem_player = None;
                         transition.last_active_filter = None;
@@ -3300,7 +3329,12 @@ impl App {
                 }
             }
             let now = Instant::now();
-            transition.started_at = Some(now);
+            // Backdate the clock so the fades, filters and handoff match the
+            // audio position both decks just jumped to.
+            transition.started_at = Some(
+                now.checked_sub(Duration::from_secs_f64(offset))
+                    .unwrap_or(now),
+            );
             transition.begin_phase_lock(now);
         }
 

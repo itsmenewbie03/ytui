@@ -458,6 +458,28 @@ impl MixPlan {
     pub fn preload_at(&self) -> f64 {
         (self.mix_start - PRELOAD_LEAD_SECONDS).max(0.0)
     }
+
+    /// How far into the overlap playback already is when the transition is
+    /// actually started.
+    ///
+    /// The UI notices `mix_start` on its next tick, and a seek can land inside
+    /// the blend, so both decks must begin here instead of replaying the top of
+    /// the clip. Clamped to the overlap so a late start cannot run past it.
+    pub fn start_offset(&self, position: f64) -> f64 {
+        (position - self.mix_start).clamp(0.0, self.blend_duration)
+    }
+
+    /// Where the incoming deck belongs after `offset` seconds of the blend.
+    /// The outgoing deck runs at native speed, the incoming at `tempo_ratio`.
+    pub fn incoming_position_at(&self, offset: f64) -> f64 {
+        self.incoming_cue + offset * self.tempo_ratio
+    }
+
+    /// True once playback is past the whole overlap, so starting a transition
+    /// now would only replay audio the listener has already moved past.
+    pub fn blend_finished(&self, position: f64) -> bool {
+        position >= self.mix_start + self.blend_duration
+    }
 }
 
 /// Builds a transition plan. Returns `None` when the tracks are too short to overlap.
@@ -1996,6 +2018,28 @@ mod tests {
             "incoming blend ends at {incoming_end:.3}, past the {:.3}s clearance boundary",
             incoming.duration - 5.0,
         );
+    }
+
+    #[test]
+    fn late_transition_starts_at_the_playback_offset() {
+        let outgoing = analysis(120.0, 0.8, 240.0);
+        let incoming = analysis(120.0, 0.8, 240.0);
+        let mut plan =
+            plan_transition("out", &outgoing, 240.0, "in", &incoming, 8, 12.0).expect("plan");
+        plan.mix_start = 100.0;
+        plan.blend_duration = 8.0;
+        plan.incoming_cue = 4.0;
+        plan.tempo_ratio = 1.045;
+
+        // Before the blend nothing has elapsed; a late tick or seek moves both
+        // decks into the overlap instead of replaying it from zero.
+        assert_eq!(plan.start_offset(99.0), 0.0);
+        assert!((plan.start_offset(100.25) - 0.25).abs() < 1e-9);
+        assert_eq!(plan.start_offset(140.0), 8.0);
+        assert!((plan.incoming_position_at(0.25) - 4.26125).abs() < 1e-9);
+
+        assert!(!plan.blend_finished(107.9));
+        assert!(plan.blend_finished(108.0));
     }
 
     #[test]

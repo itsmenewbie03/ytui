@@ -69,6 +69,10 @@ const PHASE_LOCK_UNTIL: f64 = 0.90;
 /// An offset larger than this fraction of a beat is a grid disagreement, not a
 /// phase error, so it is left alone rather than chased.
 const PHASE_LOCK_MAX_BEATS: f64 = 0.3;
+/// Below this overlap there is no time to measure a phase error, nudge the
+/// deck, and let it settle before the handoff. A jog pulse there only makes the
+/// handover wobble, so short blends keep their plain tempo match.
+const PHASE_LOCK_MIN_BLEND_SECONDS: f64 = 4.0;
 /// A nudge never takes the incoming deck past this speed, even stacked on a
 /// large tempo stretch.
 const MAX_TOTAL_SPEED_UP: f64 = 1.12;
@@ -1342,6 +1346,9 @@ impl Transition {
         if self.plan.kind != MixKind::Beatmatched || self.handoff_done {
             return None;
         }
+        if self.plan.blend_duration < PHASE_LOCK_MIN_BLEND_SECONDS {
+            return None;
+        }
         let base = self.plan.tempo_ratio;
 
         if let Some(until) = self.phase_pulse_until {
@@ -2376,5 +2383,54 @@ mod tests {
 
         // More than a third of a beat apart is a grid disagreement, not drift.
         assert!(beat_phase_error(&outgoing, 0.1, &incoming, 0.35, 1.0).is_none());
+    }
+
+    fn beatmatched_plan(blend_duration: f64) -> MixPlan {
+        MixPlan {
+            outgoing_video_id: "out".to_owned(),
+            incoming_video_id: "in".to_owned(),
+            outgoing_bpm: 130.0,
+            incoming_bpm: 130.0,
+            tempo_ratio: 1.0,
+            tempo_match_mode: TempoMatchMode::Normal,
+            mix_start: 100.0,
+            incoming_cue: 0.0,
+            blend_duration,
+            bars: ((blend_duration / (4.0 * 60.0 / 130.0)).round() as u32).max(1),
+            kind: MixKind::Beatmatched,
+            vocal_overlap: 0.0,
+            bass_swap_fraction: 0.75,
+            overlap_beats: ((blend_duration / (60.0 / 130.0)).round() as u32).max(1),
+        }
+    }
+
+    #[test]
+    fn short_blends_skip_the_phase_nudge() {
+        let outgoing = analysis(130.0, 0.9, 240.0);
+        let incoming = analysis(130.0, 0.9, 240.0);
+        let now = Instant::now();
+
+        // A long overlap eventually nudges the late incoming deck.
+        let mut long = Transition::new(beatmatched_plan(8.0));
+        long.started_at = Some(now);
+        long.next_phase_check = None;
+        let mut long_speed = None;
+        for _ in 0..PHASE_LOCK_SAMPLES {
+            long_speed = long.phase_lock_speed(&outgoing, 10.1, &incoming, 10.15, now);
+        }
+        assert!(long_speed.is_some(), "a long blend should still phase-lock");
+
+        // A one-bar blend is over before a nudge could settle, so it stays put.
+        let mut short = Transition::new(beatmatched_plan(1.846));
+        short.started_at = Some(now);
+        short.next_phase_check = None;
+        for _ in 0..PHASE_LOCK_SAMPLES * 2 {
+            assert!(
+                short
+                    .phase_lock_speed(&outgoing, 10.1, &incoming, 10.15, now)
+                    .is_none(),
+                "short blends must keep their plain tempo match"
+            );
+        }
     }
 }
